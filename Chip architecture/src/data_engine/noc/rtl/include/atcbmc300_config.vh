@@ -1,0 +1,549 @@
+`ifdef ATCBMC300_CONFIG_VH
+`else
+`define ATCBMC300_CONFIG_VH
+
+
+`define NDS_FPGA
+
+// ================================================================
+// Configurable Items of ATCBMC300
+// ================================================================
+//
+// Project   : SOC AIACC
+// Topology  : Single ATCBMC300, unified 128-bit data width
+// Masters   : 11 used (MST0~MST10 of 16)
+//   MST0  = PCIe_m       (AXI4, 128-bit,             8/8 outstanding)
+//   MST1  = PCIe_smi     (AXI4, 128-bit -- requires external lite->full
+//                         + 32->128 upsize before reaching this port)
+//   MST2  = UART_m       (AXI4, 128-bit,             1/1 outstanding -> raised to 2)
+//   MST3  = AIACC_m0     (AXI4, 128-bit,             8/8 outstanding)
+//   MST4  = AIACC_m1
+//   MST5  = AIACC_m2
+//   MST6  = AIACC_m3
+//   MST7  = AIACC_m4
+//   MST8  = AIACC_m5
+//   MST9  = AIACC_m6
+//   MST10 = AIACC_m7
+// Slaves    : 10 used (SLV0~SLV9 of 32)
+//   SLV0  = ATCBMC300 internal regs (1 MB @ 0x8010_0000, fixed)
+//   SLV1  = AIACC_AXIS              (1 MB window @ 0x2_0000_0000, 8G 之上不占 HBM; slave uses 4 KB only)
+//   SLV2  = HBM_AXI4_0              (1 GB @ 0x0_0000_0000 -> SAXI_00, stack0)
+//   SLV3  = HBM_AXI4_1              (1 GB @ 0x0_4000_0000 -> SAXI_01, stack0)
+//   SLV4  = HBM_AXI4_2              (1 GB @ 0x0_8000_0000 -> SAXI_02, stack0;
+//                                    SLV0 落在此窗口内(对 MST0 不连通, 仍达 HBM);
+//                                    SLV1 已搬至 0x2_0000_0000, HBM 0-8G 无洞)
+//   SLV5  = HBM_AXI4_3              (1 GB @ 0x0_C000_0000 -> SAXI_03, stack0)
+//   SLV6  = HBM_AXI4_4              (1 GB @ 0x1_0000_0000 -> SAXI_16, stack1)
+//   SLV7  = HBM_AXI4_5              (1 GB @ 0x1_4000_0000 -> SAXI_17, stack1)
+//   SLV8  = HBM_AXI4_6              (1 GB @ 0x1_8000_0000 -> SAXI_18, stack1)
+//   SLV9  = HBM_AXI4_7              (1 GB @ 0x1_C000_0000 -> SAXI_19, stack1)
+//   窗口只决定流量走哪个 HBM 口, 不做发起者隔离: 任何 SMC/host 可访问全 8GB。
+// Connectivity:
+//   PCIe_m     -> all 8 HBM
+//   PCIe_smi   -> AIACC_AXIS only
+//   UART_m     -> all slaves (incl. internal regs, for register programming)
+//   AIACC_m0~7 -> all 8 HBM
+// ================================================================
+
+
+//-------------------------------------------------
+// Global Parameters
+//-------------------------------------------------
+`define ATCBMC300_ID_WIDTH   8
+`define ATCBMC300_ADDR_WIDTH 40
+`define ATCBMC300_DATA_WIDTH 128
+
+// Slave priority decode (overlapping address ranges).
+// 必须开启: SLV0/SLV1 (控制窗 @0x8000_0000/0x8010_0000) 落在 SLV4 的
+// 1GB HBM 窗口 [0x8000_0000,0xC000_0000) 内; 开启后低编号 slave 优先,
+// 控制访问到达控制口, 其余地址到达 HBM。非重叠地址行为不变。
+`define ATCBMC300_PRIORITY_DECODE
+
+
+//-------------------------------------------------
+// AXI Master Port 0  ==  PCIe_m
+//-------------------------------------------------
+`define ATCBMC300_MST0_SUPPORT
+`define ATCBMC300_MST0_DEFAULT_PRIORITY_RELOAD 1
+`define ATCBMC300_MST0_DEFAULT_HIGH_PRIORITY   0
+`define ATCBMC300_MST0_OUTSTANDING_DEPTH       8
+
+
+// VPERL_BEGIN
+// $MST_NUM = 16;
+// $SLV_NUM = 32;
+//: //-------------------------------------------------
+//: // AXI Master Ports
+//: //-------------------------------------------------
+// for($i = 1; $i < $MST_NUM; ++$i) {
+//: //`define ATCBMC300_MST${i}_SUPPORT
+//: //`define ATCBMC300_MST${i}_DEFAULT_PRIORITY_RELOAD 1
+//: //`define ATCBMC300_MST${i}_OUTSTANDING_DEPTH 4
+// }
+//: //-------------------------------------------------
+//: // AXI Slave Ports
+//: //-------------------------------------------------
+// for($j = 0; $j < $SLV_NUM; ++$j) {
+//: //`define ATCBMC300_SLV${j}_SUPPORT
+//#: //`define ATCBMC300_SLV${j}_RESP_OUT_OF_ORDER_SUPPORT
+//: //`define ATCBMC300_SLV${j}_BASE_ADDR 0000_0000_0000_0000
+//: //`define ATCBMC300_SLV${j}_SIZE 1
+//: //`define ATCBMC300_SLV${j}_FIFO_DEPTH 4
+// }
+//: //-------------------------------------------------
+//: // AXI Master & Slave Ports Connectivity
+//: //-------------------------------------------------
+// for($i = 0; $i < $MST_NUM; ++$i) {
+//: `ifdef ATCBMC300_MST${i}_SUPPORT
+// for($j = 0; $j < $SLV_NUM; ++$j) {
+//:   //`define ATCBMC300_MST${i}_SLV${j}
+// }
+//: `endif // ATCBMC300_MST${i}
+// }
+// VPERL_END
+
+// VPERL_GENERATED_BEGIN
+//-------------------------------------------------
+// AXI Master Ports
+//-------------------------------------------------
+// MST1 = PCIe_smi (after external AXI4-lite -> AXI4 + 32 -> 128 width upsize bridge)
+`define ATCBMC300_MST1_SUPPORT
+`define ATCBMC300_MST1_DEFAULT_PRIORITY_RELOAD 1
+`define ATCBMC300_MST1_OUTSTANDING_DEPTH       2
+
+// MST2 = UART_m (Excel calls for 1, BMC min is 2)
+`define ATCBMC300_MST2_SUPPORT
+`define ATCBMC300_MST2_DEFAULT_PRIORITY_RELOAD 1
+`define ATCBMC300_MST2_OUTSTANDING_DEPTH       2
+
+// MST3..MST10 = AIACC_m0..AIACC_m7
+`define ATCBMC300_MST3_SUPPORT
+`define ATCBMC300_MST3_DEFAULT_PRIORITY_RELOAD 1
+`define ATCBMC300_MST3_OUTSTANDING_DEPTH       8
+`define ATCBMC300_MST4_SUPPORT
+`define ATCBMC300_MST4_DEFAULT_PRIORITY_RELOAD 1
+`define ATCBMC300_MST4_OUTSTANDING_DEPTH       8
+`define ATCBMC300_MST5_SUPPORT
+`define ATCBMC300_MST5_DEFAULT_PRIORITY_RELOAD 1
+`define ATCBMC300_MST5_OUTSTANDING_DEPTH       8
+`define ATCBMC300_MST6_SUPPORT
+`define ATCBMC300_MST6_DEFAULT_PRIORITY_RELOAD 1
+`define ATCBMC300_MST6_OUTSTANDING_DEPTH       8
+`define ATCBMC300_MST7_SUPPORT
+`define ATCBMC300_MST7_DEFAULT_PRIORITY_RELOAD 1
+`define ATCBMC300_MST7_OUTSTANDING_DEPTH       8
+`define ATCBMC300_MST8_SUPPORT
+`define ATCBMC300_MST8_DEFAULT_PRIORITY_RELOAD 1
+`define ATCBMC300_MST8_OUTSTANDING_DEPTH       8
+`define ATCBMC300_MST9_SUPPORT
+`define ATCBMC300_MST9_DEFAULT_PRIORITY_RELOAD 1
+`define ATCBMC300_MST9_OUTSTANDING_DEPTH       8
+`define ATCBMC300_MST10_SUPPORT
+`define ATCBMC300_MST10_DEFAULT_PRIORITY_RELOAD 1
+`define ATCBMC300_MST10_OUTSTANDING_DEPTH      8
+
+// MST11..MST15 unused
+//`define ATCBMC300_MST11_SUPPORT
+//`define ATCBMC300_MST11_DEFAULT_PRIORITY_RELOAD 1
+//`define ATCBMC300_MST11_OUTSTANDING_DEPTH 4
+//`define ATCBMC300_MST12_SUPPORT
+//`define ATCBMC300_MST12_DEFAULT_PRIORITY_RELOAD 1
+//`define ATCBMC300_MST12_OUTSTANDING_DEPTH 4
+//`define ATCBMC300_MST13_SUPPORT
+//`define ATCBMC300_MST13_DEFAULT_PRIORITY_RELOAD 1
+//`define ATCBMC300_MST13_OUTSTANDING_DEPTH 4
+//`define ATCBMC300_MST14_SUPPORT
+//`define ATCBMC300_MST14_DEFAULT_PRIORITY_RELOAD 1
+//`define ATCBMC300_MST14_OUTSTANDING_DEPTH 4
+//`define ATCBMC300_MST15_SUPPORT
+//`define ATCBMC300_MST15_DEFAULT_PRIORITY_RELOAD 1
+//`define ATCBMC300_MST15_OUTSTANDING_DEPTH 4
+
+//-------------------------------------------------
+// AXI Slave Ports
+//-------------------------------------------------
+// SLV0 = ATCBMC300 internal registers (1MB fixed, FIFO_DEPTH fixed at 1, must be 1MB-aligned)
+`define ATCBMC300_SLV0_SUPPORT
+`define ATCBMC300_SLV0_BASE_ADDR `ATCBMC300_ADDR_WIDTH'h8010_0000
+
+// SLV1 = AIACC_AXIS (slave only uses 4KB but BMC SIZE granularity is 1MB)
+`define ATCBMC300_SLV1_SUPPORT
+//`define ATCBMC300_SLV1_BASE_ADDR `ATCBMC300_ADDR_WIDTH'h8000_0000
+// 8G 之上，不占 HBM（SGDMA 全覆盖无洞）；行尾勿加注释，synth_project.tcl 守卫 regex 锚定行尾
+`define ATCBMC300_SLV1_BASE_ADDR `ATCBMC300_ADDR_WIDTH'h2_0000_0000
+`define ATCBMC300_SLV1_SIZE      1   // 1 MB
+`define ATCBMC300_SLV1_FIFO_DEPTH 1   // Excel: 1 outstanding
+
+// SLV2..SLV9 = HBM_AXI4_0 .. HBM_AXI4_7  (each 1 GB; SIZE=11, size=2^(SIZE+19))
+`define ATCBMC300_SLV2_SUPPORT
+`define ATCBMC300_SLV2_BASE_ADDR `ATCBMC300_ADDR_WIDTH'h0_0000_0000
+`define ATCBMC300_SLV2_SIZE      11  // 1 GB
+`define ATCBMC300_SLV2_FIFO_DEPTH 8
+`define ATCBMC300_SLV3_SUPPORT
+`define ATCBMC300_SLV3_BASE_ADDR `ATCBMC300_ADDR_WIDTH'h0_4000_0000
+`define ATCBMC300_SLV3_SIZE      11
+`define ATCBMC300_SLV3_FIFO_DEPTH 8
+`define ATCBMC300_SLV4_SUPPORT
+`define ATCBMC300_SLV4_BASE_ADDR `ATCBMC300_ADDR_WIDTH'h0_8000_0000
+`define ATCBMC300_SLV4_SIZE      11
+`define ATCBMC300_SLV4_FIFO_DEPTH 8
+`define ATCBMC300_SLV5_SUPPORT
+`define ATCBMC300_SLV5_BASE_ADDR `ATCBMC300_ADDR_WIDTH'h0_C000_0000
+`define ATCBMC300_SLV5_SIZE      11
+`define ATCBMC300_SLV5_FIFO_DEPTH 8
+`define ATCBMC300_SLV6_SUPPORT
+`define ATCBMC300_SLV6_BASE_ADDR `ATCBMC300_ADDR_WIDTH'h1_0000_0000
+`define ATCBMC300_SLV6_SIZE      11
+`define ATCBMC300_SLV6_FIFO_DEPTH 8
+`define ATCBMC300_SLV7_SUPPORT
+`define ATCBMC300_SLV7_BASE_ADDR `ATCBMC300_ADDR_WIDTH'h1_4000_0000
+`define ATCBMC300_SLV7_SIZE      11
+`define ATCBMC300_SLV7_FIFO_DEPTH 8
+`define ATCBMC300_SLV8_SUPPORT
+`define ATCBMC300_SLV8_BASE_ADDR `ATCBMC300_ADDR_WIDTH'h1_8000_0000
+`define ATCBMC300_SLV8_SIZE      11
+`define ATCBMC300_SLV8_FIFO_DEPTH 8
+`define ATCBMC300_SLV9_SUPPORT
+`define ATCBMC300_SLV9_BASE_ADDR `ATCBMC300_ADDR_WIDTH'h1_C000_0000
+`define ATCBMC300_SLV9_SIZE      11
+`define ATCBMC300_SLV9_FIFO_DEPTH 8
+
+// SLV10..SLV31 unused
+//`define ATCBMC300_SLV10_SUPPORT
+//`define ATCBMC300_SLV10_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV10_SIZE 1
+//`define ATCBMC300_SLV10_FIFO_DEPTH 4
+//`define ATCBMC300_SLV11_SUPPORT
+//`define ATCBMC300_SLV11_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV11_SIZE 1
+//`define ATCBMC300_SLV11_FIFO_DEPTH 4
+//`define ATCBMC300_SLV12_SUPPORT
+//`define ATCBMC300_SLV12_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV12_SIZE 1
+//`define ATCBMC300_SLV12_FIFO_DEPTH 4
+//`define ATCBMC300_SLV13_SUPPORT
+//`define ATCBMC300_SLV13_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV13_SIZE 1
+//`define ATCBMC300_SLV13_FIFO_DEPTH 4
+//`define ATCBMC300_SLV14_SUPPORT
+//`define ATCBMC300_SLV14_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV14_SIZE 1
+//`define ATCBMC300_SLV14_FIFO_DEPTH 4
+//`define ATCBMC300_SLV15_SUPPORT
+//`define ATCBMC300_SLV15_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV15_SIZE 1
+//`define ATCBMC300_SLV15_FIFO_DEPTH 4
+//`define ATCBMC300_SLV16_SUPPORT
+//`define ATCBMC300_SLV16_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV16_SIZE 1
+//`define ATCBMC300_SLV16_FIFO_DEPTH 4
+//`define ATCBMC300_SLV17_SUPPORT
+//`define ATCBMC300_SLV17_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV17_SIZE 1
+//`define ATCBMC300_SLV17_FIFO_DEPTH 4
+//`define ATCBMC300_SLV18_SUPPORT
+//`define ATCBMC300_SLV18_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV18_SIZE 1
+//`define ATCBMC300_SLV18_FIFO_DEPTH 4
+//`define ATCBMC300_SLV19_SUPPORT
+//`define ATCBMC300_SLV19_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV19_SIZE 1
+//`define ATCBMC300_SLV19_FIFO_DEPTH 4
+//`define ATCBMC300_SLV20_SUPPORT
+//`define ATCBMC300_SLV20_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV20_SIZE 1
+//`define ATCBMC300_SLV20_FIFO_DEPTH 4
+//`define ATCBMC300_SLV21_SUPPORT
+//`define ATCBMC300_SLV21_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV21_SIZE 1
+//`define ATCBMC300_SLV21_FIFO_DEPTH 4
+//`define ATCBMC300_SLV22_SUPPORT
+//`define ATCBMC300_SLV22_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV22_SIZE 1
+//`define ATCBMC300_SLV22_FIFO_DEPTH 4
+//`define ATCBMC300_SLV23_SUPPORT
+//`define ATCBMC300_SLV23_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV23_SIZE 1
+//`define ATCBMC300_SLV23_FIFO_DEPTH 4
+//`define ATCBMC300_SLV24_SUPPORT
+//`define ATCBMC300_SLV24_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV24_SIZE 1
+//`define ATCBMC300_SLV24_FIFO_DEPTH 4
+//`define ATCBMC300_SLV25_SUPPORT
+//`define ATCBMC300_SLV25_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV25_SIZE 1
+//`define ATCBMC300_SLV25_FIFO_DEPTH 4
+//`define ATCBMC300_SLV26_SUPPORT
+//`define ATCBMC300_SLV26_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV26_SIZE 1
+//`define ATCBMC300_SLV26_FIFO_DEPTH 4
+//`define ATCBMC300_SLV27_SUPPORT
+//`define ATCBMC300_SLV27_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV27_SIZE 1
+//`define ATCBMC300_SLV27_FIFO_DEPTH 4
+//`define ATCBMC300_SLV28_SUPPORT
+//`define ATCBMC300_SLV28_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV28_SIZE 1
+//`define ATCBMC300_SLV28_FIFO_DEPTH 4
+//`define ATCBMC300_SLV29_SUPPORT
+//`define ATCBMC300_SLV29_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV29_SIZE 1
+//`define ATCBMC300_SLV29_FIFO_DEPTH 4
+//`define ATCBMC300_SLV30_SUPPORT
+//`define ATCBMC300_SLV30_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV30_SIZE 1
+//`define ATCBMC300_SLV30_FIFO_DEPTH 4
+//`define ATCBMC300_SLV31_SUPPORT
+//`define ATCBMC300_SLV31_BASE_ADDR 0000_0000_0000_0000
+//`define ATCBMC300_SLV31_SIZE 1
+//`define ATCBMC300_SLV31_FIFO_DEPTH 4
+
+//-------------------------------------------------
+// AXI Master & Slave Ports Connectivity
+//-------------------------------------------------
+
+// MST0 = PCIe_m  ->  HBM (SLV2..SLV9) + SMI (SLV1, route-2 2026-10-28)
+// MST0_SLV1 lets host SGDMA reach the SMI/IQ window at 0x2_0000_0000 (above the
+// 8G HBM, moved from 0x8000_0000 on 2026-10-30) so bulk IQ images are downloaded
+// via the 1.45GB/s DMA path instead of the AXI-Lite BAR, and the HBM map stays
+// hole-free for full 8G coverage. BAR (M_AXI_LITE 32-bit) cannot reach >=4G, so
+// host CSR access must also go via SGDMA.
+`ifdef ATCBMC300_MST0_SUPPORT
+  //`define ATCBMC300_MST0_SLV0   // PCIe_m does NOT need BMC regs
+  `define ATCBMC300_MST0_SLV1   // route-2: PCIe_m (SGDMA) -> SMI/IQ window
+  `define ATCBMC300_MST0_SLV2
+  `define ATCBMC300_MST0_SLV3
+  `define ATCBMC300_MST0_SLV4
+  `define ATCBMC300_MST0_SLV5
+  `define ATCBMC300_MST0_SLV6
+  `define ATCBMC300_MST0_SLV7
+  `define ATCBMC300_MST0_SLV8
+  `define ATCBMC300_MST0_SLV9
+  //`define ATCBMC300_MST0_SLV10
+  //`define ATCBMC300_MST0_SLV11
+  //`define ATCBMC300_MST0_SLV12
+  //`define ATCBMC300_MST0_SLV13
+  //`define ATCBMC300_MST0_SLV14
+  //`define ATCBMC300_MST0_SLV15
+  //`define ATCBMC300_MST0_SLV16
+  //`define ATCBMC300_MST0_SLV17
+  //`define ATCBMC300_MST0_SLV18
+  //`define ATCBMC300_MST0_SLV19
+  //`define ATCBMC300_MST0_SLV20
+  //`define ATCBMC300_MST0_SLV21
+  //`define ATCBMC300_MST0_SLV22
+  //`define ATCBMC300_MST0_SLV23
+  //`define ATCBMC300_MST0_SLV24
+  //`define ATCBMC300_MST0_SLV25
+  //`define ATCBMC300_MST0_SLV26
+  //`define ATCBMC300_MST0_SLV27
+  //`define ATCBMC300_MST0_SLV28
+  //`define ATCBMC300_MST0_SLV29
+  //`define ATCBMC300_MST0_SLV30
+  //`define ATCBMC300_MST0_SLV31
+`endif // ATCBMC300_MST0
+
+// MST1 = PCIe_smi  ->  AIACC_AXIS only (SLV1)
+`ifdef ATCBMC300_MST1_SUPPORT
+  //`define ATCBMC300_MST1_SLV0
+  `define ATCBMC300_MST1_SLV1
+  //`define ATCBMC300_MST1_SLV2
+  //`define ATCBMC300_MST1_SLV3
+  //`define ATCBMC300_MST1_SLV4
+  //`define ATCBMC300_MST1_SLV5
+  //`define ATCBMC300_MST1_SLV6
+  //`define ATCBMC300_MST1_SLV7
+  //`define ATCBMC300_MST1_SLV8
+  //`define ATCBMC300_MST1_SLV9
+  //`define ATCBMC300_MST1_SLV10
+  //`define ATCBMC300_MST1_SLV11
+  //`define ATCBMC300_MST1_SLV12
+  //`define ATCBMC300_MST1_SLV13
+  //`define ATCBMC300_MST1_SLV14
+  //`define ATCBMC300_MST1_SLV15
+  //`define ATCBMC300_MST1_SLV16
+  //`define ATCBMC300_MST1_SLV17
+  //`define ATCBMC300_MST1_SLV18
+  //`define ATCBMC300_MST1_SLV19
+  //`define ATCBMC300_MST1_SLV20
+  //`define ATCBMC300_MST1_SLV21
+  //`define ATCBMC300_MST1_SLV22
+  //`define ATCBMC300_MST1_SLV23
+  //`define ATCBMC300_MST1_SLV24
+  //`define ATCBMC300_MST1_SLV25
+  //`define ATCBMC300_MST1_SLV26
+  //`define ATCBMC300_MST1_SLV27
+  //`define ATCBMC300_MST1_SLV28
+  //`define ATCBMC300_MST1_SLV29
+  //`define ATCBMC300_MST1_SLV30
+  //`define ATCBMC300_MST1_SLV31
+`endif // ATCBMC300_MST1
+
+// MST2 = UART_m  ->  ALL slaves (debug / config / full-access)
+`ifdef ATCBMC300_MST2_SUPPORT
+  `define ATCBMC300_MST2_SLV0
+  `define ATCBMC300_MST2_SLV1
+  `define ATCBMC300_MST2_SLV2
+  `define ATCBMC300_MST2_SLV3
+  `define ATCBMC300_MST2_SLV4
+  `define ATCBMC300_MST2_SLV5
+  `define ATCBMC300_MST2_SLV6
+  `define ATCBMC300_MST2_SLV7
+  `define ATCBMC300_MST2_SLV8
+  `define ATCBMC300_MST2_SLV9
+  //`define ATCBMC300_MST2_SLV10
+  //`define ATCBMC300_MST2_SLV11
+  //`define ATCBMC300_MST2_SLV12
+  //`define ATCBMC300_MST2_SLV13
+  //`define ATCBMC300_MST2_SLV14
+  //`define ATCBMC300_MST2_SLV15
+  //`define ATCBMC300_MST2_SLV16
+  //`define ATCBMC300_MST2_SLV17
+  //`define ATCBMC300_MST2_SLV18
+  //`define ATCBMC300_MST2_SLV19
+  //`define ATCBMC300_MST2_SLV20
+  //`define ATCBMC300_MST2_SLV21
+  //`define ATCBMC300_MST2_SLV22
+  //`define ATCBMC300_MST2_SLV23
+  //`define ATCBMC300_MST2_SLV24
+  //`define ATCBMC300_MST2_SLV25
+  //`define ATCBMC300_MST2_SLV26
+  //`define ATCBMC300_MST2_SLV27
+  //`define ATCBMC300_MST2_SLV28
+  //`define ATCBMC300_MST2_SLV29
+  //`define ATCBMC300_MST2_SLV30
+  //`define ATCBMC300_MST2_SLV31
+`endif // ATCBMC300_MST2
+
+// MST3 = AIACC_m0  ->  HBM only (SLV2..SLV9)
+`ifdef ATCBMC300_MST3_SUPPORT
+  //`define ATCBMC300_MST3_SLV0
+  //`define ATCBMC300_MST3_SLV1
+  `define ATCBMC300_MST3_SLV2
+  `define ATCBMC300_MST3_SLV3
+  `define ATCBMC300_MST3_SLV4
+  `define ATCBMC300_MST3_SLV5
+  `define ATCBMC300_MST3_SLV6
+  `define ATCBMC300_MST3_SLV7
+  `define ATCBMC300_MST3_SLV8
+  `define ATCBMC300_MST3_SLV9
+`endif // ATCBMC300_MST3
+
+// MST4 = AIACC_m1  ->  HBM only
+`ifdef ATCBMC300_MST4_SUPPORT
+  //`define ATCBMC300_MST4_SLV0
+  //`define ATCBMC300_MST4_SLV1
+  `define ATCBMC300_MST4_SLV2
+  `define ATCBMC300_MST4_SLV3
+  `define ATCBMC300_MST4_SLV4
+  `define ATCBMC300_MST4_SLV5
+  `define ATCBMC300_MST4_SLV6
+  `define ATCBMC300_MST4_SLV7
+  `define ATCBMC300_MST4_SLV8
+  `define ATCBMC300_MST4_SLV9
+`endif // ATCBMC300_MST4
+
+// MST5 = AIACC_m2  ->  HBM only
+`ifdef ATCBMC300_MST5_SUPPORT
+  //`define ATCBMC300_MST5_SLV0
+  //`define ATCBMC300_MST5_SLV1
+  `define ATCBMC300_MST5_SLV2
+  `define ATCBMC300_MST5_SLV3
+  `define ATCBMC300_MST5_SLV4
+  `define ATCBMC300_MST5_SLV5
+  `define ATCBMC300_MST5_SLV6
+  `define ATCBMC300_MST5_SLV7
+  `define ATCBMC300_MST5_SLV8
+  `define ATCBMC300_MST5_SLV9
+`endif // ATCBMC300_MST5
+
+// MST6 = AIACC_m3  ->  HBM only
+`ifdef ATCBMC300_MST6_SUPPORT
+  //`define ATCBMC300_MST6_SLV0
+  //`define ATCBMC300_MST6_SLV1
+  `define ATCBMC300_MST6_SLV2
+  `define ATCBMC300_MST6_SLV3
+  `define ATCBMC300_MST6_SLV4
+  `define ATCBMC300_MST6_SLV5
+  `define ATCBMC300_MST6_SLV6
+  `define ATCBMC300_MST6_SLV7
+  `define ATCBMC300_MST6_SLV8
+  `define ATCBMC300_MST6_SLV9
+`endif // ATCBMC300_MST6
+
+// MST7 = AIACC_m4  ->  HBM only
+`ifdef ATCBMC300_MST7_SUPPORT
+  //`define ATCBMC300_MST7_SLV0
+  //`define ATCBMC300_MST7_SLV1
+  `define ATCBMC300_MST7_SLV2
+  `define ATCBMC300_MST7_SLV3
+  `define ATCBMC300_MST7_SLV4
+  `define ATCBMC300_MST7_SLV5
+  `define ATCBMC300_MST7_SLV6
+  `define ATCBMC300_MST7_SLV7
+  `define ATCBMC300_MST7_SLV8
+  `define ATCBMC300_MST7_SLV9
+`endif // ATCBMC300_MST7
+
+// MST8 = AIACC_m5  ->  HBM only
+`ifdef ATCBMC300_MST8_SUPPORT
+  //`define ATCBMC300_MST8_SLV0
+  //`define ATCBMC300_MST8_SLV1
+  `define ATCBMC300_MST8_SLV2
+  `define ATCBMC300_MST8_SLV3
+  `define ATCBMC300_MST8_SLV4
+  `define ATCBMC300_MST8_SLV5
+  `define ATCBMC300_MST8_SLV6
+  `define ATCBMC300_MST8_SLV7
+  `define ATCBMC300_MST8_SLV8
+  `define ATCBMC300_MST8_SLV9
+`endif // ATCBMC300_MST8
+
+// MST9 = AIACC_m6  ->  HBM only
+`ifdef ATCBMC300_MST9_SUPPORT
+  //`define ATCBMC300_MST9_SLV0
+  //`define ATCBMC300_MST9_SLV1
+  `define ATCBMC300_MST9_SLV2
+  `define ATCBMC300_MST9_SLV3
+  `define ATCBMC300_MST9_SLV4
+  `define ATCBMC300_MST9_SLV5
+  `define ATCBMC300_MST9_SLV6
+  `define ATCBMC300_MST9_SLV7
+  `define ATCBMC300_MST9_SLV8
+  `define ATCBMC300_MST9_SLV9
+`endif // ATCBMC300_MST9
+
+// MST10 = AIACC_m7  ->  HBM only
+`ifdef ATCBMC300_MST10_SUPPORT
+  //`define ATCBMC300_MST10_SLV0
+  //`define ATCBMC300_MST10_SLV1
+  `define ATCBMC300_MST10_SLV2
+  `define ATCBMC300_MST10_SLV3
+  `define ATCBMC300_MST10_SLV4
+  `define ATCBMC300_MST10_SLV5
+  `define ATCBMC300_MST10_SLV6
+  `define ATCBMC300_MST10_SLV7
+  `define ATCBMC300_MST10_SLV8
+  `define ATCBMC300_MST10_SLV9
+`endif // ATCBMC300_MST10
+
+// MST11..MST15 unused (kept commented for future expansion)
+`ifdef ATCBMC300_MST11_SUPPORT
+  //`define ATCBMC300_MST11_SLV0
+`endif // ATCBMC300_MST11
+`ifdef ATCBMC300_MST12_SUPPORT
+  //`define ATCBMC300_MST12_SLV0
+`endif // ATCBMC300_MST12
+`ifdef ATCBMC300_MST13_SUPPORT
+  //`define ATCBMC300_MST13_SLV0
+`endif // ATCBMC300_MST13
+`ifdef ATCBMC300_MST14_SUPPORT
+  //`define ATCBMC300_MST14_SLV0
+`endif // ATCBMC300_MST14
+`ifdef ATCBMC300_MST15_SUPPORT
+  //`define ATCBMC300_MST15_SLV0
+`endif // ATCBMC300_MST15
+// VPERL_GENERATED_END
+
+
+`endif // ATCBMC300_CONFIG_VH
