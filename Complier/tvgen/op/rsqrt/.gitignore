@@ -1,0 +1,6 @@
+__pycache__/
+doc/
+rtl_stress_logs/
+../aiacc_generator/
+../smc_simulator/
+log/
