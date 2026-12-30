@@ -2,8 +2,7 @@
 // Module: ds_transpose_engine
 // Function: 4-stage pipeline transpose with Ping-Pong SRAM buffers.
 // Notes:
-//   - Single outstanding instruction, no true overlap between different
-//     instructions (Case5 TB currently assumes serial instructions).
+//   - Two banks allow a second instruction to write during readout.
 //   - Two SRAM banks (ram_wrapper) used in ping-pong fashion.
 //   - Read/write control kept simple and aligned with unit test behavior.
 // =============================================================================
@@ -70,7 +69,6 @@ module ds_transpose_engine #(
     reg        wr_active;
     reg [1:0]  wr_dtype;
     reg [5:0]  wr_dim0, wr_dim1;
-    reg [1:0]  wr_tid;
 
     reg        rd_active;
     reg        rd_pactive;
@@ -118,7 +116,7 @@ module ds_transpose_engine #(
     wire rd_en_sram;     // 4.读使能: 本拍对当前读bank读; 关直到当前读bank写满(可读)
 
     reg [ADDR_W-1:0] wr_row;
-    reg bank_filled;
+    wire bank_filled;
     wire rd_bank_done;
 
     // 写使能：必须存在正在写的指令上下文，且写入目标 bank 仍处于 WR 状态
@@ -126,23 +124,12 @@ module ds_transpose_engine #(
     assign s_tready = wr_active && wr_bank_ok;
     assign wr_en_sram = s_tvalid && s_tready;
 
-    // 写路径: 写满则 写切换 翻转
+    // Compare at full precision: the encoded maximum is 32, not zero.
+    assign bank_filled = wr_en_sram && (wr_row == (wr_dim1 - 6'd1));
     always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            wr_row <= 0; bank_filled <= 0;
-        end else if (inst_accept) begin
-            wr_row <= 0; bank_filled <= 0;
-        end else if (wr_en_sram) begin
-            if (wr_row == wr_dim1[ADDR_W-1:0] - 1) begin
-                wr_row <= 0;
-                bank_filled <= 1;
-            end else begin
-                wr_row <= wr_row + 1;
-                bank_filled <= 0;
-            end
-        end else begin
-            bank_filled <= 0;
-        end
+        if (!rst_n) wr_row <= 0;
+        else if (inst_accept || bank_filled) wr_row <= 0;
+        else if (wr_en_sram) wr_row <= wr_row + 1'b1;
     end
 
     // bank 状态：写满转 FULL；读空转 EMPTY；读选择由“最早写满 seq”决定
@@ -157,7 +144,6 @@ module ds_transpose_engine #(
             wr_dtype    <= 2'b0;
             wr_dim0     <= 6'd0;
             wr_dim1     <= 6'd0;
-            wr_tid      <= 2'b0;
 
             rd_active   <= 1'b0;
             rd_sw       <= 1'b0;
@@ -176,7 +162,6 @@ module ds_transpose_engine #(
                     bank_dtype0 <= data_type;
                     bank_dim00  <= t_dim0_cnt + 6'd1;
                     bank_dim10  <= t_dim1_cnt + 6'd1;
-                    bank_tid0   <= s_tid;
                     bank_seq0   <= seq_alloc;
                 end else begin
                     wr_sw     <= 1'b1;
@@ -184,7 +169,6 @@ module ds_transpose_engine #(
                     bank_dtype1 <= data_type;
                     bank_dim01  <= t_dim0_cnt + 6'd1;
                     bank_dim11  <= t_dim1_cnt + 6'd1;
-                    bank_tid1   <= s_tid;
                     bank_seq1   <= seq_alloc;
                 end
                 seq_alloc <= seq_alloc + 1'b1;
@@ -193,7 +177,11 @@ module ds_transpose_engine #(
                 wr_dtype  <= data_type;
                 wr_dim0   <= t_dim0_cnt + 6'd1;
                 wr_dim1   <= t_dim1_cnt + 6'd1;
-                wr_tid    <= s_tid;
+            end
+            // No stream payload is guaranteed valid on the instruction cycle.
+            if (wr_en_sram && (wr_row == 0)) begin
+                if (wr_sw) bank_tid1 <= s_tid;
+                else       bank_tid0 <= s_tid;
             end
             // 写满：当前 WR bank -> FULL，停止 wr_active（该指令输入结束应在此附近发生）
             if (bank_filled) begin
@@ -247,7 +235,7 @@ module ds_transpose_engine #(
 
     assign rd_en_sram = rd_pactive && !rd_fetch_done && !p3_stall;
 
-    assign rd_bank_done = rd_en_sram && (scan_row == p1_dim1[ADDR_W-1:0] - 1) && (rd_col == p1_dim0[ADDR_W-1:0] - 1);
+    assign rd_bank_done = rd_en_sram && (scan_row == p1_dim1 - 6'd1) && (rd_col == p1_dim0 - 6'd1);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -256,9 +244,9 @@ module ds_transpose_engine #(
             rd_col <= 0;
             scan_row <= 0;
         end else if (rd_en_sram) begin
-            if (scan_row == p1_dim1[ADDR_W-1:0] - 1) begin
+            if (scan_row == p1_dim1 - 6'd1) begin
                 scan_row <= 0;
-                rd_col   <= (rd_col == p1_dim0[ADDR_W-1:0] - 1) ? 0 : rd_col + 1;
+                rd_col   <= (rd_col == p1_dim0 - 6'd1) ? 0 : rd_col + 1;
             end else scan_row <= scan_row + 1;
         end
     end
@@ -315,8 +303,8 @@ module ds_transpose_engine #(
             p1_vld    <= rd_en_sram;
             p1_col    <= rd_col;
             p1_scan   <= scan_row;
-            p1_last_r <= (scan_row == p1_dim1[ADDR_W-1:0] - 1);
-            p1_last_c <= (rd_col == p1_dim0[ADDR_W-1:0] - 1);
+            p1_last_r <= (scan_row == p1_dim1 - 6'd1);
+            p1_last_c <= (rd_col == p1_dim0 - 6'd1);
             p1_rdata  <= rd_en_sram ? sram_rd_data : p1_rdata;
         end
     end
@@ -372,7 +360,7 @@ module ds_transpose_engine #(
                 assemble_reg <= 0;
                 m_vld_r <= 0;
                 m_last_r <= 0;
-            end else begin
+            end else if (!p3_stall) begin
                 if (m_tvalid && m_tready) m_vld_r <= 0;
                 if (p2_vld) begin
                     if (m_tvalid && m_tready && (p2_scan == 0))

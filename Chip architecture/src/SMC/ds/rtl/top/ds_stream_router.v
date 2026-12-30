@@ -65,24 +65,31 @@ module ds_stream_router #(
 );
 
 
-    wire stb_to_ldb_pipe = (stb_in_tid == 2'b00) && stb_in_tvalid;
-    wire stb_to_ldb = (stb_in_tid == 2'b01) && stb_in_tvalid;
-    wire stb_to_stb_pipe = (stb_in_tid == 2'b10) && stb_in_tvalid;
-    wire stb_to_stb = (stb_in_tid == 2'b11) && stb_in_tvalid;
+    // Hold the selected input through stalls, bubbles and the last beat.
+    wire stb_req = stb_in_tvalid && stb_in_tid[0];
+    wire ldb_req = ldb_in_tvalid && ldb_in_tid[0];
+    reg in_locked, in_ldb, prefer_ldb;
+    wire select_ldb = in_locked ? in_ldb : (ldb_req && (!stb_req || prefer_ldb));
+    wire eng_from_stb = stb_req && !select_ldb;
+    wire eng_from_ldb = ldb_req && select_ldb;
+    assign eng_s_tvalid = eng_from_stb || eng_from_ldb;
+    assign eng_s_tdata = select_ldb ? ldb_in_tdata : stb_in_tdata;
+    assign eng_s_tlast = select_ldb ? ldb_in_tlast : stb_in_tlast;
+    assign eng_s_tkeep = select_ldb ? (ldb_in_tkeep & ldb_in_tstrb) :
+                                     (stb_in_tkeep & stb_in_tstrb);
+    assign eng_s_tid = select_ldb ? ldb_in_tid : stb_in_tid;
 
-    wire ldb_to_ldb_pipe = (ldb_in_tid == 2'b00) && ldb_in_tvalid;
-    wire ldb_to_ldb = (ldb_in_tid == 2'b01) && ldb_in_tvalid;
-    wire ldb_to_stb_pipe = (ldb_in_tid == 2'b10) && ldb_in_tvalid;
-    wire ldb_to_stb = (ldb_in_tid == 2'b11) && ldb_in_tvalid;
-
-    // ---- Ingress to Engine（仅“经 DS 逻辑”的路径进 engine，由 tid 决定） ----
-    wire eng_from_stb = stb_to_ldb || stb_to_stb;
-    wire eng_from_ldb = ldb_to_ldb || ldb_to_stb;
-    assign eng_s_tdata  = eng_from_stb ? stb_in_tdata  : (eng_from_ldb ? ldb_in_tdata  : {DATA_W{1'b0}});
-    assign eng_s_tvalid = eng_from_stb ? stb_in_tvalid : (eng_from_ldb ? ldb_in_tvalid : 1'b0);
-    assign eng_s_tlast  = eng_from_stb ? stb_in_tlast  : (eng_from_ldb ? ldb_in_tlast  : 1'b0);
-    assign eng_s_tkeep  = eng_from_stb ? stb_in_tkeep && stb_in_tstrb  : (eng_from_ldb ? ldb_in_tkeep && ldb_in_tstrb : {(DATA_W/8){1'b0}});
-    assign eng_s_tid    = eng_from_stb ? stb_in_tid    : (eng_from_ldb ? ldb_in_tid    : 2'b00);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            in_locked <= 0;
+            in_ldb <= 0;
+            prefer_ldb <= 0;
+        end else if (eng_s_tvalid) begin
+            in_locked <= !(eng_s_tready && eng_s_tlast);
+            in_ldb <= select_ldb;
+            if (eng_s_tready && eng_s_tlast) prefer_ldb <= !select_ldb;
+        end
+    end
 
     // ---- Pipe 路径：输入先进入 1 级 ingress buffer，再进入 1 级 pipe 输出寄存器 ----
     // 这样可保持“直通打一拍”的时序，并在接收端 backpressure 时不丢中间拍。
@@ -108,23 +115,38 @@ module ds_stream_router #(
     reg [DATA_W/8-1:0] pipe_stb_strb_r;
     reg [1:0]   pipe_stb_tid_r;
 
-    wire pipe_ldb_ready = !pipe_ldb_vld_r || ldb_out_tready;
-    wire pipe_stb_ready = !pipe_stb_vld_r || stb_out_tready;
-
-    wire stb_buf_to_ldb = stb_pipe_buf_vld_r && (stb_pipe_buf_tid_r == 2'b00) && pipe_ldb_ready;
-    wire stb_buf_to_stb = stb_pipe_buf_vld_r && (stb_pipe_buf_tid_r == 2'b10) && pipe_stb_ready;
-    wire ldb_buf_to_ldb = ldb_pipe_buf_vld_r && (ldb_pipe_buf_tid_r == 2'b00) && pipe_ldb_ready;
-    wire ldb_buf_to_stb = ldb_pipe_buf_vld_r && (ldb_pipe_buf_tid_r == 2'b10) && pipe_stb_ready;
-    wire stb_buf_pop = stb_buf_to_ldb || stb_buf_to_stb;
-    wire ldb_buf_pop = ldb_buf_to_ldb || ldb_buf_to_stb;
-    wire stb_pipe_in_ready = !stb_pipe_buf_vld_r || stb_buf_pop;
-    wire ldb_pipe_in_ready = !ldb_pipe_buf_vld_r || ldb_buf_pop;
-    wire stb_pipe_in_hs = stb_in_tvalid && stb_in_tready && ((stb_in_tid == 2'b00) || (stb_in_tid == 2'b10));
-    wire ldb_pipe_in_hs = ldb_in_tvalid && ldb_in_tready && ((ldb_in_tid == 2'b00) || (ldb_in_tid == 2'b10));
-    wire capture_ldb_from_stb = stb_buf_to_ldb;
-    wire capture_ldb_from_ldb = ldb_buf_to_ldb;
-    wire capture_stb_from_stb = stb_buf_to_stb;
-    wire capture_stb_from_ldb = ldb_buf_to_stb;
+    // Each destination has one arbiter. A bypass beat leaves its input
+    // buffer only when the corresponding output register captures it.
+    wire capture_ldb_from_stb, capture_ldb_from_ldb, eng_to_ldb;
+    wire capture_stb_from_stb, capture_stb_from_ldb, eng_to_stb;
+    ds_output_arbiter to_ldb (
+        .clk(clk), .rst_n(rst_n),
+        .stb_req(stb_pipe_buf_vld_r && !stb_pipe_buf_tid_r[1]),
+        .ldb_req(ldb_pipe_buf_vld_r && !ldb_pipe_buf_tid_r[1]),
+        .eng_req(eng_m_tvalid && !eng_m_tid[1]),
+        .stb_last(stb_pipe_buf_last_r), .ldb_last(ldb_pipe_buf_last_r),
+        .eng_last(eng_m_tlast), .pipe_valid(pipe_ldb_vld_r), .ready(ldb_out_tready),
+        .take_stb(capture_ldb_from_stb), .take_ldb(capture_ldb_from_ldb),
+        .show_engine(eng_to_ldb)
+    );
+    ds_output_arbiter to_stb (
+        .clk(clk), .rst_n(rst_n),
+        .stb_req(stb_pipe_buf_vld_r && stb_pipe_buf_tid_r[1]),
+        .ldb_req(ldb_pipe_buf_vld_r && ldb_pipe_buf_tid_r[1]),
+        .eng_req(eng_m_tvalid && eng_m_tid[1]),
+        .stb_last(stb_pipe_buf_last_r), .ldb_last(ldb_pipe_buf_last_r),
+        .eng_last(eng_m_tlast), .pipe_valid(pipe_stb_vld_r), .ready(stb_out_tready),
+        .take_stb(capture_stb_from_stb), .take_ldb(capture_stb_from_ldb),
+        .show_engine(eng_to_stb)
+    );
+    wire stb_buf_pop = capture_ldb_from_stb || capture_stb_from_stb;
+    wire ldb_buf_pop = capture_ldb_from_ldb || capture_stb_from_ldb;
+    assign stb_in_tready = stb_in_tid[0] ? (eng_from_stb && eng_s_tready) :
+                                            (!stb_pipe_buf_vld_r || stb_buf_pop);
+    assign ldb_in_tready = ldb_in_tid[0] ? (eng_from_ldb && eng_s_tready) :
+                                            (!ldb_pipe_buf_vld_r || ldb_buf_pop);
+    wire stb_pipe_in_hs = stb_in_tvalid && stb_in_tready && !stb_in_tid[0];
+    wire ldb_pipe_in_hs = ldb_in_tvalid && ldb_in_tready && !ldb_in_tid[0];
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -191,12 +213,6 @@ module ds_stream_router #(
         end
     end
 
-    assign stb_in_tready = stb_to_stb_pipe ? stb_pipe_in_ready : (stb_to_ldb_pipe ? stb_pipe_in_ready : (eng_from_stb ? eng_s_tready :  1'b0));
-    assign ldb_in_tready = ldb_to_ldb_pipe ? ldb_pipe_in_ready : (ldb_to_stb_pipe ? ldb_pipe_in_ready : (eng_from_ldb ? eng_s_tready :  1'b0));
-
-    // ---- Egress：pipe 寄存器输出 / engine 输出；engine 输出时用 eng_m_tid 选路与带出 tid ----
-    wire eng_to_ldb = eng_m_tvalid && !eng_m_tid[1];  // tid 2'b00, 2'b01 -> LDB
-    wire eng_to_stb = eng_m_tvalid &&  eng_m_tid[1];  // tid 2'b10, 2'b11 -> STB
     assign ldb_out_tdata  = pipe_ldb_vld_r ? pipe_ldb_data_r : eng_m_tdata;
     assign ldb_out_tvalid = pipe_ldb_vld_r ? 1'b1 : eng_to_ldb;
     assign ldb_out_tid    = pipe_ldb_vld_r ? pipe_ldb_tid_r : eng_m_tid;
@@ -211,9 +227,44 @@ module ds_stream_router #(
     assign stb_out_tkeep  = pipe_stb_vld_r ? pipe_stb_keep_r : eng_m_tkeep;
     assign stb_out_tstrb  = pipe_stb_vld_r ? pipe_stb_strb_r : eng_m_tkeep;
 
-    // Engine 仅在对应出口未被 pipe 占用时才能握手，避免与 pipe 同时驱动同一通道
-    assign eng_m_tready = (eng_to_ldb && !pipe_ldb_vld_r) ? ldb_out_tready :
-                          (eng_to_stb && !pipe_stb_vld_r) ? stb_out_tready :
-                          1'b0;
+    assign eng_m_tready = (eng_to_ldb && ldb_out_tready) || (eng_to_stb && stb_out_tready);
+endmodule
 
+// Frame-level round robin. Bypass traffic uses the existing output register.
+// A selected engine waits for that register to drain before driving the bus.
+module ds_output_arbiter (
+    input wire clk, rst_n,
+    input wire stb_req, ldb_req, eng_req,
+    input wire stb_last, ldb_last, eng_last,
+    input wire pipe_valid, ready,
+    output wire take_stb, take_ldb, show_engine
+);
+    localparam STB = 2'd0, LDB = 2'd1, ENG = 2'd2;
+    reg [1:0] owner, priority_src;
+    reg locked;
+    reg [1:0] grant;
+    always @(*) begin
+        if (locked) grant = owner;
+        else case (priority_src)
+            STB: grant = stb_req ? STB : (ldb_req ? LDB : ENG);
+            LDB: grant = ldb_req ? LDB : (eng_req ? ENG : STB);
+            default: grant = eng_req ? ENG : (stb_req ? STB : LDB);
+        endcase
+    end
+    assign take_stb = grant == STB && stb_req && (!pipe_valid || ready);
+    assign take_ldb = grant == LDB && ldb_req && (!pipe_valid || ready);
+    assign show_engine = grant == ENG && eng_req && !pipe_valid;
+    wire finish = (take_stb && stb_last) || (take_ldb && ldb_last) ||
+                  (show_engine && ready && eng_last);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            locked <= 0;
+            owner <= STB;
+            priority_src <= STB;
+        end else if (take_stb || take_ldb || show_engine) begin
+            locked <= !finish;
+            owner <= grant;
+            if (finish) priority_src <= grant == ENG ? STB : grant + 1'b1;
+        end
+    end
 endmodule

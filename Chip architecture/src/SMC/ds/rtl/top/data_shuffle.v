@@ -101,7 +101,7 @@ module data_shuffle #(
     );
 
 
-    // ---- Instruction Manager（reshape/transpose 独立发射与 busy，共 FIFO） ----
+    // ---- Instruction Manager（按共享流顺序发射，连续 transpose 可用双 bank） ----
     ds_inst_manager #(
         .DEPTH(PARAM_OUTSTANDING_INST_NUM)
     ) u_inst_mgr (
@@ -109,7 +109,8 @@ module data_shuffle #(
         .rst_n                 (rst_n),
         .crd_ds                (crd_ds),
         .inst_fire             (inst_fire),
-        .inst_data             (inst_data), 
+        .inst_data             (inst_data),
+        .last_active_smc       (cru_ds[38:34] == smc_id_int),
         .reshape_done          (rsh_done),
         .transpose_done        (trp_done),
         .transpose_inst_ready  (trp_inst_ready),

@@ -1,6 +1,6 @@
 // =============================================================================
 // Module: ds_reshape_engine
-// 三级流水：Input Compactor (按 r_in_cnt 压实) -> Linear FIFO -> Output Formatter (按 r_out_cnt 截取 + TLAST)
+// 三级流水：Input Compactor (按 r_in_cnt 压实) -> Circular FIFO -> Output Formatter (按 r_out_cnt 截取 + TLAST)
 // 与发射约定：inst_fire 单周期有效时锁存 data_type/r_in_cnt/r_out_cnt；done = !active（无指令在执行时为 1，便于 TB 采样）。
 // =============================================================================
 
@@ -35,191 +35,82 @@ module ds_reshape_engine #(
     output wire [1:0]          m_tid      // 与 s_tid 一致，供 egress 选路
 );
 
-    localparam MIN_ELEM_W = 4;
-    localparam MAX_ELEMS  = DATA_W / MIN_ELEM_W;
-    localparam BYTE_N     = DATA_W / 8;
+    localparam BYTE_N = DATA_W / 8;
+    localparam BW = $clog2(2*DATA_W+1);
+    localparam FIFO_DEPTH = 1 << FIFO_AW;
 
-    // ---- instruction latch ----
-    reg               active;
-    reg [7:0]         curr_r_in, curr_r_out;
-    reg [5:0]         curr_elem_w;
-    reg [15:0]        wr_beat_cnt;
-    reg [15:0]        rd_total_beats;
-    reg               curr_in_done;
-    reg               beats_calc_pending;
-    reg [23:0]        beats_calc_num;
-    reg [7:0]         beats_calc_den;
-    reg [7:0]         beats_calc_rem;
-    reg [4:0]         beats_calc_iter;
-    reg [FIFO_AW:0]   wr_word_cnt;  // 本指令已写入 FIFO 的字数，用于 pop 时释放
-    reg [1:0]         curr_tid;     // 本指令对应 stream 的 tid，首拍 s_handshake 锁存
-    reg [29:0]        latched_total_bits; // TLAST 后 beats_calc：总有效位数 = 元素总数 * elem_w
+    // Each input contains r_in_cnt densely packed elements, low bits first.
+    // Keep normal frame buffering, but start draining at capacity so that
+    // long frames can make progress before their final input beat arrives.
+    reg active, first_word, input_done, draining;
+    reg [1:0] curr_tid;
+    reg [BW-1:0] in_bits, out_bits, tail_bits;
+    reg [FIFO_AW-1:0] wr_ptr, rd_ptr;
+    reg [FIFO_AW:0] fifo_cnt;
+    wire fifo_full = fifo_cnt == FIFO_DEPTH;
+    wire fifo_empty = fifo_cnt == 0;
+    wire start = inst_fire && !active;
+    wire s_fire = s_tvalid && s_tready;
+    wire m_fire = m_tvalid && m_tready;
+    wire finish = m_fire && m_tlast;
+    assign s_tready = active && !input_done && !fifo_full;
+    assign done = !active;
 
-    wire inst_accept = inst_fire && !active;
-
-    wire                     s_handshake = s_tvalid && s_tready;
-    wire                     m_handshake = m_tvalid && m_tready;
-
-    reg [FIFO_AW-1:0]        wr_ptr;
-    reg [FIFO_AW:0]          fifo_cnt;
-    wire                     fifo_full = (fifo_cnt == (1 << FIFO_AW));
-    wire                     fifo_wr;  // assign 在 compactor 段
-
-    // Output policy for synthesis QoR:
-    // - Only start outputting AFTER input is fully received (curr_in_done=1).
-    //   This removes the need for continuous per-cycle division-based estimation and
-    //   reduces control/data-path complexity for timing/area.
-    wire [15:0]              max_output_beats = rd_total_beats;
-    wire                     more_beats_to_send;
-
-    // Bit-exact unsigned 24/8 restoring divider, one quotient bit per cycle.
-    // Reuses beats_calc_num as the dividend shift register and final quotient.
-    wire [8:0] beats_calc_shift = {beats_calc_rem, beats_calc_num[23]};
-    wire [8:0] beats_calc_trial = beats_calc_shift - {1'b0, beats_calc_den};
-    wire       beats_calc_qbit = ~beats_calc_trial[8];
-    wire [7:0] beats_calc_rem_next =
-        beats_calc_qbit ? beats_calc_trial[7:0] : beats_calc_shift[7:0];
-    wire [23:0] beats_calc_num_next =
-        {beats_calc_num[22:0], beats_calc_qbit};
-
-
-    // 指令结束：最后一拍输出握手时清 active；输出阶段必须在 curr_in_done 后才会开始
-    wire                     pop_cmd            = active && curr_in_done && !more_beats_to_send && m_handshake;
-    wire [FIFO_AW:0]         pop_num = pop_cmd ? wr_word_cnt : {(FIFO_AW+1){1'b0}};
+    // One input can produce at most one full word plus a partial tail.
+    reg [DATA_W-1:0] wr_acc;
+    reg [BW-1:0] wr_bits;
+    wire [BW-1:0] packed_bits = wr_bits + in_bits;
+    wire [DATA_W-1:0] masked = s_tdata & ({DATA_W{1'b1}} >> (DATA_W-in_bits));
+    wire [2*DATA_W-1:0] packed_data = {{DATA_W{1'b0}}, wr_acc} |
+                                      ({{DATA_W{1'b0}}, masked} << wr_bits);
+    wire full_word = packed_bits >= DATA_W;
+    wire [BW-1:0] remainder = full_word ? packed_bits - DATA_W : packed_bits;
+    wire flush = input_done && (wr_bits != 0);
+    wire fifo_wr = (s_fire && full_word) || (flush && !fifo_full);
+    wire [DATA_W-1:0] compactor_wr_data = flush ? wr_acc : packed_data[DATA_W-1:0];
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            active   <= 1'b0;
-            curr_tid <= 2'b0;
-            wr_beat_cnt <= 16'd0;
-            rd_total_beats <= 16'd0;
-            curr_r_in <= 8'd0;
-            curr_r_out <= 8'd0;
-            curr_elem_w <= 6'd0;
-            curr_in_done  <= 1'b0;
-            beats_calc_pending <= 1'b0;
-            beats_calc_num <= 24'd0;
-            beats_calc_den <= 8'd0;
-            beats_calc_rem <= 8'd0;
-            beats_calc_iter <= 5'd0;
-            wr_word_cnt   <= {(FIFO_AW+1){1'b0}};
-            latched_total_bits <= 30'd0;
-        end else begin
-            if (pop_cmd) begin
-                active      <= 1'b0;
-                curr_in_done <= 1'b0;
-                beats_calc_pending <= 1'b0;
-                beats_calc_rem <= 8'd0;
-                beats_calc_iter <= 5'd0;
-            end
-            if (inst_accept) begin
-                active    <= 1'b1;
-                curr_in_done <= 1'b0;
-                beats_calc_pending <= 1'b0;
-                beats_calc_rem <= 8'd0;
-                beats_calc_iter <= 5'd0;
-                curr_r_in <= r_in_cnt;
-                curr_r_out <= r_out_cnt;
-                case (data_type)
-                    2'b00:   curr_elem_w <= 6'd4;
-                    2'b01:   curr_elem_w <= 6'd8;
-                    2'b10:   curr_elem_w <= 6'd16;
-                    default: curr_elem_w <= 6'd32;
-                endcase
-                wr_beat_cnt <= 16'd0;
-                wr_word_cnt <= {(FIFO_AW+1){1'b0}};
-            end
-            if (s_handshake && !curr_in_done) begin
-                if (wr_beat_cnt == 16'd0) curr_tid <= s_tid;  // 首拍锁存 tid，供输出路由
-                wr_beat_cnt <= wr_beat_cnt + 1'b1;
+            active <= 0;
+            first_word <= 0;
+            input_done <= 0;
+            draining <= 0;
+            curr_tid <= 0;
+            in_bits <= 0;
+            out_bits <= 0;
+            tail_bits <= 0;
+            wr_acc <= 0;
+            wr_bits <= 0;
+        end else if (start) begin
+            active <= 1;
+            first_word <= 1;
+            input_done <= 0;
+            draining <= 0;
+            in_bits <= (r_in_cnt << data_type) << 2;
+            out_bits <= (r_out_cnt << data_type) << 2;
+            wr_acc <= 0;
+            wr_bits <= 0;
+        end else if (active) begin
+            if (fifo_full || (s_fire && s_tlast)) draining <= 1;
+            if (s_fire) begin
+                if (first_word) curr_tid <= s_tid;
+                first_word <= 0;
+                wr_acc <= full_word ? packed_data[2*DATA_W-1:DATA_W] : packed_data[DATA_W-1:0];
+                wr_bits <= remainder;
                 if (s_tlast) begin
-                    // Capture numerator/denominator on TLAST, then run the
-                    // bit-exact 24-cycle restoring divider before output.
-                    beats_calc_num <= (wr_beat_cnt + 16'd1) * curr_r_in;
-                    beats_calc_den <= curr_r_out;
-                    beats_calc_rem <= 8'd0;
-                    beats_calc_iter <= 5'd24;
-                    beats_calc_pending <= 1'b1;
+                    input_done <= 1;
+                    tail_bits <= remainder == 0 ? DATA_W : remainder;
                 end
+            end else if (flush && fifo_wr) begin
+                wr_bits <= 0;
+                wr_acc <= 0;
             end
-            if (beats_calc_pending) begin
-                if (beats_calc_iter == 5'd24)
-                    latched_total_bits <= beats_calc_num * curr_elem_w;
-
-                if (beats_calc_den == 8'd0) begin
-                    rd_total_beats <= 16'd0;
-                    curr_in_done <= 1'b1;
-                    beats_calc_pending <= 1'b0;
-                    beats_calc_iter <= 5'd0;
-                end else begin
-                    beats_calc_num <= beats_calc_num_next;
-                    beats_calc_rem <= beats_calc_rem_next;
-                    if (beats_calc_iter == 5'd1) begin
-                        rd_total_beats <= beats_calc_num_next[15:0];
-                        curr_in_done <= 1'b1;
-                        beats_calc_pending <= 1'b0;
-                        beats_calc_iter <= 5'd0;
-                    end else begin
-                        beats_calc_iter <= beats_calc_iter - 1'b1;
-                    end
-                end
-            end
-            if (fifo_wr)
-                wr_word_cnt <= wr_word_cnt + 1'b1;
-        end
-    end
-
-    // ========== Input Compactor ==========
-    // 数据路径：AXI-Stream 有效数据 → 按 r_in_cnt×elem_w 计算有效位 → 直接写入 wr_acc LSB，满 128b 写 FIFO
-    // 假设每拍 AXI 有效位数不超过 DATA_W（由总线位宽保证），wr_acc 容量为 2×DATA_W，不会溢出
-    reg  [2*DATA_W-1:0] wr_acc;      
-    reg  [8:0]          wr_bits;     
-    wire [8:0]          wr_elem_bits = curr_r_in * curr_elem_w;
-    wire [DATA_W-1:0]   s_tdata_masked =
-        (wr_elem_bits == 9'd0)
-            ? {DATA_W{1'b0}}
-            : (s_tdata & ({DATA_W{1'b1}} >> (DATA_W - wr_elem_bits)));
-
-    
-    wire [8:0]          wr_bits_new = wr_bits + (s_handshake ? wr_elem_bits : 9'd0);
-    wire                wr_has_word = wr_bits_new >= DATA_W;
-    wire [8:0]          wr_bits_remain = wr_has_word ? (wr_bits_new - DATA_W) : wr_bits_new;
-    wire [2*DATA_W-1:0] wr_acc_new =
-        s_handshake
-            ? (wr_acc | ({{(2*DATA_W-DATA_W){1'b0}}, s_tdata_masked} << wr_bits))
-            : wr_acc;
-    wire [2*DATA_W-1:0] wr_acc_next   = wr_has_word ? (wr_acc_new >> DATA_W) : wr_acc_new;
-
-
-    wire [DATA_W-1:0]   compactor_wr_data = wr_acc_new[DATA_W-1:0];
-    wire               compactor_wr_this_cycle = (s_handshake && wr_has_word) || (curr_in_done && (wr_bits != 9'd0));
-    assign             fifo_wr                 = compactor_wr_this_cycle && !fifo_full;
-
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            wr_acc  <= {(2*DATA_W){1'b0}};
-            wr_bits <= 9'd0;
-        end else begin
-            if (s_handshake) begin
-                wr_acc  <= wr_acc_next;
-                wr_bits <= wr_bits_remain;
-            end
-            else if (curr_in_done && (wr_bits != 9'd0)) begin
-            wr_acc  <= {(2*DATA_W){1'b0}};
-            wr_bits <= 9'd0;
-            end
-            else if (pop_cmd) begin
-                wr_acc  <= {(2*DATA_W){1'b0}};
-                wr_bits <= 9'd0;
+            if (finish) begin
+                active <= 0;
+                draining <= 0;
             end
         end
     end
-
-    assign s_tready = active && !curr_in_done && !beats_calc_pending;
-
-   // ------------------ FIFO Write ------------------
-    // rd_ptr used by split/single FIFO read mux; must be declared before generate (DC/Presto).
-    reg [FIFO_AW-1:0] rd_ptr;
 
     // Split inferred SRAM into two banks when FIFO_AW>1: halves decode fanout (max_cap).
     wire [DATA_W-1:0] fifo_mem_rd_word;
@@ -246,88 +137,62 @@ module ds_reshape_engine #(
             assign fifo_mem_rd_word = fifo_mem[rd_ptr];
         end
     endgenerate
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) wr_ptr <= {FIFO_AW{1'b0}};
-        else if (pop_cmd) wr_ptr <= {FIFO_AW{1'b0}};
-        else if (fifo_wr) wr_ptr <= wr_ptr + 1'b1;
-    end
+    // Count actual resident words, including a flushed partial word. The
+    // last FIFO read is identifiable only after any pending flush completes.
+    reg [2*DATA_W-1:0] rd_buf;
+    reg [BW-1:0] rd_bits;
+    wire tail_stored = input_done && !flush;
+    wire all_loaded = tail_stored && fifo_empty;
+    wire last_read = tail_stored && (fifo_cnt == 1);
+    wire [BW-1:0] fetch_bits = last_read ? tail_bits : DATA_W;
+    wire [BW-1:0] send_bits = rd_bits < out_bits ? rd_bits : out_bits;
+    wire [BW-1:0] send_bytes = (send_bits + 7) >> 3;
 
-    // ------------------ FIFO Read ------------------
-    wire fifo_empty = (fifo_cnt == {(FIFO_AW+1){1'b0}});
-
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) fifo_cnt <= {(FIFO_AW+1){1'b0}};
-        else fifo_cnt <= fifo_cnt + (fifo_wr ? 1'b1 : {(FIFO_AW+1){1'b0}}) - pop_num;
-    end
-
-    // ========== Output Formatter ==========
-    // 始终维护 2*DATA_W 的 rd_buf；FIFO 当拍读出有效数据，需要时同拍合并到 rd_buf 并可选同拍输出，无需 refill_pending。
-    reg [2*DATA_W-1:0]  rd_buf;
-    reg [8:0]           rd_bits;   // rd_buf 当前有效位数
-
-    reg [15:0]          out_beat_cnt;
-
-    // 每拍“逻辑上”想送的位数；本拍实际送出 need_bits = min(剩余位数, out_bits_per_beat)，与 tdata/tkeep 一致
-    wire [15:0]         out_bits_per_beat = curr_r_out * curr_elem_w;
-    wire [31:0]         bits_done_pre     = out_beat_cnt * out_bits_per_beat;
-    wire [31:0]         bits_left =
-        (latched_total_bits > bits_done_pre) ? (latched_total_bits - bits_done_pre) : 32'd0;
-    wire [15:0]         need_bits =
-        (bits_left >= out_bits_per_beat) ? out_bits_per_beat : bits_left[15:0];
-    wire [15:0]         need_on_bus = (need_bits > DATA_W) ? DATA_W : need_bits;
-    wire [15:0]         rd_bits_u    = {7'd0, rd_bits};
-
-    wire                can_output_beat = (need_bits != 16'd0) && (rd_bits_u >= need_bits);
-    assign              more_beats_to_send = (out_beat_cnt < (max_output_beats - 1'b1));
-
-    wire                fifo_rd_en = (curr_in_done && active && (out_beat_cnt < max_output_beats)) && !can_output_beat && !fifo_empty;
-    wire [DATA_W-1:0]   fifo_rd_data = fifo_rd_en ? fifo_mem_rd_word : {DATA_W{1'b0}};
-    wire [8:0]          fifo_rd_cnt = fifo_rd_en ? DATA_W : 0;
-    wire [2*DATA_W-1:0] rd_buf_after_refill = rd_buf | ({{DATA_W{1'b0}}, fifo_rd_data} << rd_bits);
-    wire [8:0]          rd_bits_after_refill = rd_bits + fifo_rd_cnt;
-
-    wire [DATA_W-1:0]   out_word_raw = rd_buf[DATA_W-1:0];
-    wire [DATA_W-1:0]   out_word =
-        (need_on_bus >= DATA_W) ? out_word_raw
-                                : (out_word_raw & ({DATA_W{1'b1}} >> (DATA_W - need_on_bus)));
-    wire [4:0]          out_byte_cnt = (need_on_bus + 16'd7) >> 3;
-    wire [BYTE_N-1:0]   m_tkeep_val  =
-        (out_byte_cnt == 5'd0) ? {BYTE_N{1'b0}}
-        : ((out_byte_cnt >= BYTE_N) ? {BYTE_N{1'b1}}
-           : ({BYTE_N{1'b1}} >> (BYTE_N - out_byte_cnt)));
+    // Refill and output can proceed on the same edge. Keeping a spare word
+    // decouples the memory read enable from the downstream ready path.
+    wire fifo_rd_en = draining && !fifo_empty && (rd_bits <= DATA_W);
+    wire [2*DATA_W-1:0] refill = fifo_rd_en ?
+        ({{DATA_W{1'b0}}, fifo_mem_rd_word} << rd_bits) : 0;
+    wire [BW-1:0] appended_bits = rd_bits + (fifo_rd_en ? fetch_bits : 0);
+    wire [2*DATA_W-1:0] appended = rd_buf | refill;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            rd_ptr       <= {FIFO_AW{1'b0}};
-            rd_buf       <= {(2*DATA_W){1'b0}};
-            rd_bits      <= 9'd0;
-            out_beat_cnt <= 16'd0;
+            wr_ptr <= 0;
+            rd_ptr <= 0;
+            fifo_cnt <= 0;
+            rd_buf <= 0;
+            rd_bits <= 0;
         end else begin
-            if (pop_cmd || inst_accept) begin
-                out_beat_cnt <= 16'd0;
-                rd_buf  <= {(2*DATA_W){1'b0}};
-                rd_bits <= 9'd0;
-                rd_ptr   <= {FIFO_AW{1'b0}};
-            end else if (m_handshake) begin
-                rd_buf   <= rd_buf_after_refill >> need_bits;
-                rd_bits  <= rd_bits_after_refill - need_bits[8:0];
-                out_beat_cnt <= out_beat_cnt + 1'b1;
-            end else if (fifo_rd_en) begin
-                rd_buf   <= rd_buf_after_refill;
-                rd_bits  <= rd_bits_after_refill;
+            if (fifo_wr) wr_ptr <= wr_ptr + 1'b1;
+            if (fifo_rd_en) rd_ptr <= rd_ptr + 1'b1;
+            case ({fifo_wr, fifo_rd_en})
+                2'b10: fifo_cnt <= fifo_cnt + 1'b1;
+                2'b01: fifo_cnt <= fifo_cnt - 1'b1;
+                default: ;
+            endcase
+            if (m_fire || fifo_rd_en) begin
+                rd_buf <= m_fire ? (appended >> send_bits) : appended;
+                rd_bits <= m_fire ? appended_bits - send_bits : appended_bits;
             end
-            if (fifo_rd_en)
-                rd_ptr <= rd_ptr + 1'b1;
         end
     end
 
-    // tdata/tkeep 仅在 tvalid 周期表征本拍；无稀疏数据字节时 tstrb 可与 tkeep 同源（见 data_shuffle）
-    assign  m_tdata  = m_tvalid ? out_word : {DATA_W{1'b0}};
-    assign  m_tkeep  = m_tvalid ? m_tkeep_val : {BYTE_N{1'b0}};
-    assign  m_tid    = curr_tid;
-    // Only assert output valid after input phase completes
-    assign  m_tvalid = curr_in_done && can_output_beat;
-    assign  m_tlast  = curr_in_done && !more_beats_to_send;
-    assign  done     = !active;
+    assign m_tvalid = active && (rd_bits != 0) && ((rd_bits >= out_bits) || all_loaded);
+    assign m_tlast = m_tvalid && all_loaded && (rd_bits <= out_bits);
+    assign m_tdata = m_tvalid ?
+        (rd_buf[DATA_W-1:0] & ({DATA_W{1'b1}} >> (DATA_W-send_bits))) : 0;
+    assign m_tkeep = m_tvalid ? ({BYTE_N{1'b1}} >> (BYTE_N-send_bytes)) : 0;
+    assign m_tid = curr_tid;
 
+`ifndef SYNTHESIS
+    // synthesis translate_off
+    always @(posedge clk) begin
+        if (rst_n && start && (r_in_cnt == 0 || r_out_cnt == 0 ||
+            r_in_cnt > (DATA_W >> (data_type + 3'd2)) ||
+            r_out_cnt > (DATA_W >> (data_type + 3'd2))))
+            $error("DS reshape counts must be nonzero and fit one beat");
+    end
+    // synthesis translate_on
+`endif
 endmodule
