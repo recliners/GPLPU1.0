@@ -16,7 +16,7 @@
 //  2. 支持写入和读取流水线
 //
 //Architecture:
-//  - 4个独立的BRAM Bank（Bank 0-3）
+//  - 默认8个独立的BRAM Bank（Bank 0-7）
 //  - 4个写端口（Write Port 0-3）
 //  - 4个读端口（Read Port 0-3）
 //  - 约束：同一时刻，多个端口不能访问同一个Bank
@@ -106,17 +106,14 @@ module user_register #(
 // ==========================================================================
 // 1. 控制信号提取（布局与位宽见 i_cru_ur_mapping.md）
 // 写端口：[ur_we, ur_wbank, ur_waddr, ur_wbe, ur_smc_id_en_w] = 33 位
-// 读端口：[ur_re, ur_rbank, ur_raddr, ur_smc_id_en_r] = 20 位
+// 读端口：[ur_re, ur_rbank, ur_raddr, ur_smc_id_en_r] = 17 位
 // smc_id_en 使能语义：smc_id_en >= SMC_ID 时本 SMC 被该端口指令使能
 //
 // i_cru_ur 位宽计算（与 PARAM_CRU_UR_WIDTH 一致，无越界）：
 //   WR_PORT_WIDTH = 1+BANK_BIT_NUM+BANK_ADDR_BIT_NUM+BYTE_CNT+5 = 33 (默认)
-//   RD_PORT_WIDTH = 1+BANK_BIT_NUM+(BANK_BIT_NUM+BANK_ADDR_BIT_NUM)+5 = 20 (默认)
-//   总位宽 = 4*33 + 4*20 = 212 → i_cru_ur[211:0]，o_cru_ur 同宽，赋值未超范围
+//   RD_PORT_WIDTH = 1+BANK_BIT_NUM+BANK_ADDR_BIT_NUM+5 = 17 (默认)
+//   总位宽 = 4*33 + 4*17 = 200 → i_cru_ur[199:0]，o_cru_ur 同宽，赋值未超范围
 // ==========================================================================
-localparam RD_ADDR_BITS  = PARAM_UR_BANK_BIT_NUM + PARAM_UR_BANK_ADDR_BIT_NUM;  // internal full address bits
-localparam RD_PORT_WIDTH = 1 + PARAM_UR_BANK_BIT_NUM + PARAM_UR_BANK_ADDR_BIT_NUM + 5;
-
 // 写端口0 [32:0]
 wire        w_ur_we_0    = i_cru_ur[0];
 wire [2:0]  w_ur_wbank_0 = i_cru_ur[3:1];
@@ -177,12 +174,6 @@ wire [7:0]  w_ur_raddr_3 = i_cru_ur[194:187];
 wire [4:0]  w_ur_smc_id_en_r3 = i_cru_ur[199:195];
 wire        w_ur_re_3_eff = w_ur_re_3 && (w_ur_smc_id_en_r3 >= SMC_ID);
 
-// Internal full read address (bank + in-bank addr)
-wire [RD_ADDR_BITS-1:0] w_ur_raddr_0_full = {w_ur_rbank_0, w_ur_raddr_0};
-wire [RD_ADDR_BITS-1:0] w_ur_raddr_1_full = {w_ur_rbank_1, w_ur_raddr_1};
-wire [RD_ADDR_BITS-1:0] w_ur_raddr_2_full = {w_ur_rbank_2, w_ur_raddr_2};
-wire [RD_ADDR_BITS-1:0] w_ur_raddr_3_full = {w_ur_rbank_3, w_ur_raddr_3};
-
 // ==========================================================================
 // 2. pipeline寄存
 // ==========================================================================
@@ -191,11 +182,6 @@ reg         r_we_pipe[0:PARAM_UR_BANK_CNT-1];
 reg [7:0]   r_waddr_pipe[0:PARAM_UR_BANK_CNT-1];
 reg [15:0]  r_wbe_pipe[0:PARAM_UR_BANK_CNT-1];
 reg [127:0] r_wdata_pipe[0:PARAM_UR_BANK_CNT-1];
-
-// 读取流水线寄存
-reg         r_re_pipe[0:PARAM_UR_BANK_CNT-1];
-reg [7:0]   r_raddr_pipe[0:PARAM_UR_BANK_CNT-1];
-reg [127:0] r_rdata_pipe[0:PARAM_UR_BANK_CNT-1];
 
 // 声明为wire类型，用于连续赋值（与 bank_sram 数量一致）
 wire [PARAM_UR_BANK_CNT-1:0]   w_bank_ena;
@@ -277,81 +263,60 @@ always @(posedge i_clk or negedge i_rst_n) begin
     end
 end
 // ==========================================================================
-// 读取流水线寄存逻辑
-// 注意：如果多个读端口访问同一个Bank，只有优先级最高的端口生效
-// 优先级：Port 0 > Port 1 > Port 2 > Port 3
-// 约束：外部应确保4个读端口访问不同的Bank，避免冲突
+// CRU 读请求在两种存储实现中共用仲裁逻辑，优先级 0 > 1 > 2 > 3。
+// 流水模式只寄存地址和使能。空闲拍清除使能，释放 Bank 给 URA。
 // ==========================================================================
+wire [PARAM_UR_BANK_CNT-1:0] cru_read;
+wire [7:0] cru_row [0:PARAM_UR_BANK_CNT-1];
+genvar j;
+generate
+    for (j = 0; j < PARAM_UR_BANK_CNT; j = j + 1) begin : read_request
+        wire hit0 = w_ur_re_0_eff && (w_ur_rbank_0 == j);
+        wire hit1 = w_ur_re_1_eff && (w_ur_rbank_1 == j);
+        wire hit2 = w_ur_re_2_eff && (w_ur_rbank_2 == j);
+        wire hit3 = w_ur_re_3_eff && (w_ur_rbank_3 == j);
+        wire enable = hit0 | hit1 | hit2 | hit3;
+        wire [7:0] row = hit0 ? w_ur_raddr_0 :
+                         hit1 ? w_ur_raddr_1 :
+                         hit2 ? w_ur_raddr_2 : w_ur_raddr_3;
+        if (PARAM_UR_RDI_PIPE_CNT) begin : piped
+            reg valid_q;
+            reg [7:0] row_q;
+            always @(posedge i_clk or negedge i_rst_n) begin
+                if (!i_rst_n) begin
+                    valid_q <= 1'b0;
+                    row_q <= 8'd0;
+                end else begin
+                    valid_q <= enable;
+                    if (enable) row_q <= row;
+                end
+            end
+            assign cru_read[j] = valid_q;
+            assign cru_row[j] = row_q;
+        end else begin : direct
+            assign cru_read[j] = enable;
+            assign cru_row[j] = row;
+        end
+    end
+endgenerate
+
+// 每个端口的 {有效位, Bank} 跟随请求流水和同步 RAM 的一拍读延迟。
+wire [15:0] read_route = {w_ur_re_3_eff, w_ur_rbank_3, w_ur_re_2_eff, w_ur_rbank_2,
+                          w_ur_re_1_eff, w_ur_rbank_1, w_ur_re_0_eff, w_ur_rbank_0};
+reg [15:0] route_q, response_q;
 always @(posedge i_clk or negedge i_rst_n) begin
     if (!i_rst_n) begin
-        for (i = 0; i < PARAM_UR_BANK_CNT; i = i + 1) begin
-            r_re_pipe[i]    <= 1'b0;
-            r_raddr_pipe[i] <= 8'd0;
-            r_rdata_pipe[i] <= 128'd0;
-        end
+        route_q <= 16'd0;
+        response_q <= 16'd0;
     end else begin
-        for (i = 0; i < PARAM_UR_BANK_CNT; i = i + 1) begin
-            // 优先级：Port 0 > Port 1 > Port 2 > Port 3
-            if (w_ur_re_0_eff && (w_ur_rbank_0 == i)) begin
-                r_re_pipe[i]    <= w_ur_re_0_eff;
-                r_raddr_pipe[i] <= w_ur_raddr_0;
-                r_rdata_pipe[i] <= w_bank_doutb[i];
-            end else if (w_ur_re_1_eff && (w_ur_rbank_1 == i)) begin
-                r_re_pipe[i]    <= w_ur_re_1_eff;
-                r_raddr_pipe[i] <= w_ur_raddr_1;
-                r_rdata_pipe[i] <= w_bank_doutb[i];
-            end else if (w_ur_re_2_eff && (w_ur_rbank_2 == i)) begin
-                r_re_pipe[i]    <= w_ur_re_2_eff;
-                r_raddr_pipe[i] <= w_ur_raddr_2;
-                r_rdata_pipe[i] <= w_bank_doutb[i];
-            end else if (w_ur_re_3_eff && (w_ur_rbank_3 == i)) begin
-                r_re_pipe[i]    <= w_ur_re_3_eff;
-                r_raddr_pipe[i] <= w_ur_raddr_3;
-                r_rdata_pipe[i] <= w_bank_doutb[i];
-            end else begin
-                r_re_pipe[i]    <= r_re_pipe[i];
-                r_raddr_pipe[i] <= r_raddr_pipe[i];
-                r_rdata_pipe[i] <= r_rdata_pipe[i];
-            end
-        end
+        route_q <= read_route;
+        response_q <= PARAM_UR_RDI_PIPE_CNT ? route_q : read_route;
     end
 end
-
-// ==========================================================================
-// Bank 索引打拍 - 用于匹配 memory 读延迟一拍
-// ==========================================================================
-
-
-// ==========================================================================
-// 3. 端口信号连接转换 - 使用连续赋值代替过程赋值
-// 注意：这里的条件表达式也遵循优先级：Port 0 > Port 1 > Port 2 > Port 3
-// 如果多个端口访问同一个Bank，只有优先级最高的端口生效
-// ==========================================================================
-reg [2:0] ur_rbank_c0,ur_rbank_c1,ur_rbank_c2,ur_rbank_c3;
-reg w_ur_re_0_d,w_ur_re_1_d,w_ur_re_2_d,w_ur_re_3_d;
-    always @(posedge i_clk or negedge i_rst_n) begin
-        if (!i_rst_n) begin
-            ur_rbank_c0 <= 3'd0;
-            ur_rbank_c1 <= 3'd0;
-            ur_rbank_c2 <= 3'd0;
-            ur_rbank_c3 <= 3'd0;
-            w_ur_re_0_d <= 1'b0;
-            w_ur_re_1_d <= 1'b0;
-            w_ur_re_2_d <= 1'b0;
-            w_ur_re_3_d <= 1'b0;
-        end else begin
-            ur_rbank_c0 <= w_ur_re_0_eff ? w_ur_rbank_0 : ur_rbank_c0;
-            ur_rbank_c1 <= w_ur_re_1_eff ? w_ur_rbank_1 : ur_rbank_c1;
-            ur_rbank_c2 <= w_ur_re_2_eff ? w_ur_rbank_2 : ur_rbank_c2;
-            ur_rbank_c3 <= w_ur_re_3_eff ? w_ur_rbank_3 : ur_rbank_c3;
-            w_ur_re_0_d <= w_ur_re_0_eff;
-            w_ur_re_1_d <= w_ur_re_1_eff;
-            w_ur_re_2_d <= w_ur_re_2_eff;
-            w_ur_re_3_d <= w_ur_re_3_eff;
-        end
-    end
-
-genvar j;
+wire [2:0] ur_rbank_c0, ur_rbank_c1, ur_rbank_c2, ur_rbank_c3;
+wire w_ur_re_0_d, w_ur_re_1_d, w_ur_re_2_d, w_ur_re_3_d;
+assign {w_ur_re_3_d, ur_rbank_c3, w_ur_re_2_d, ur_rbank_c2,
+        w_ur_re_1_d, ur_rbank_c1, w_ur_re_0_d, ur_rbank_c0} = response_q;
 
 `ifdef USE_XILINX_UR_BRAM
 
@@ -402,24 +367,10 @@ generate
             hit_w3 ? i_uvr_wdata_3 : 128'd0
         ) : (ura_we_en ? i_ura_wdata : 128'd0);
 
-        // CRU Read Enable Decode
-        wire hit_r0 = (!PARAM_UR_RDI_PIPE_CNT) && w_ur_re_0_eff && (w_ur_rbank_0 == j);
-        wire hit_r1 = (!PARAM_UR_RDI_PIPE_CNT) && w_ur_re_1_eff && (w_ur_rbank_1 == j);
-        wire hit_r2 = (!PARAM_UR_RDI_PIPE_CNT) && w_ur_re_2_eff && (w_ur_rbank_2 == j);
-        wire hit_r3 = (!PARAM_UR_RDI_PIPE_CNT) && w_ur_re_3_eff && (w_ur_rbank_3 == j);
-        wire cru_re_en = PARAM_UR_RDI_PIPE_CNT ? r_re_pipe[j] : (hit_r0 | hit_r1 | hit_r2 | hit_r3);
-
-        // 读取控制信号 (BRAM_PORTA / URA / CRU，假定不冲突；BRAM_PORTA 优先用于结果读取)
-        assign w_bank_enb[j] = bram_re_en | ura_re_en | cru_re_en;
-        
+        assign w_bank_enb[j] = bram_re_en | cru_read[j] | ura_re_en;
         assign w_bank_addrb[j] = bram_re_en ? BRAM_PORTA_addr[11:4] :
-                                  cru_re_en ? (
-            PARAM_UR_RDI_PIPE_CNT ? r_raddr_pipe[j] :
-            hit_r0 ? w_ur_raddr_0[7:0] :
-            hit_r1 ? w_ur_raddr_1[7:0] :
-            hit_r2 ? w_ur_raddr_2[7:0] :
-            hit_r3 ? w_ur_raddr_3[7:0] : 8'd0
-        ) : (ura_re_en ? i_ura_raddr[11:4] : 8'd0);
+                                 cru_read[j] ? cru_row[j] :
+                                 ura_re_en ? i_ura_raddr[11:4] : 8'd0;
     end
 endgenerate
 
@@ -465,23 +416,9 @@ generate
             hit_w3 ? i_uvr_wdata_3 : 128'd0
         ) : (ura_we_en ? i_ura_wdata : 128'd0);
 
-        // CRU Read Enable Decode
-        wire hit_r0 = (!PARAM_UR_RDI_PIPE_CNT) && w_ur_re_0_eff && (w_ur_rbank_0 == j);
-        wire hit_r1 = (!PARAM_UR_RDI_PIPE_CNT) && w_ur_re_1_eff && (w_ur_rbank_1 == j);
-        wire hit_r2 = (!PARAM_UR_RDI_PIPE_CNT) && w_ur_re_2_eff && (w_ur_rbank_2 == j);
-        wire hit_r3 = (!PARAM_UR_RDI_PIPE_CNT) && w_ur_re_3_eff && (w_ur_rbank_3 == j);
-        wire cru_re_en = PARAM_UR_RDI_PIPE_CNT ? r_re_pipe[j] : (hit_r0 | hit_r1 | hit_r2 | hit_r3);
-
-        // 读取控制信号
-        assign w_bank_enb[j] = cru_re_en | ura_re_en;
-        
-        assign w_bank_addrb[j] = cru_re_en ? (
-            PARAM_UR_RDI_PIPE_CNT ? r_raddr_pipe[j][7:0] :
-            hit_r0 ? w_ur_raddr_0[7:0] :
-            hit_r1 ? w_ur_raddr_1[7:0] :
-            hit_r2 ? w_ur_raddr_2[7:0] :
-            hit_r3 ? w_ur_raddr_3[7:0] : 8'd0
-        ) : (ura_re_en ? i_ura_raddr[11:4] : 8'd0);
+        assign w_bank_enb[j] = cru_read[j] | ura_re_en;
+        assign w_bank_addrb[j] = cru_read[j] ? cru_row[j] :
+                                 ura_re_en ? i_ura_raddr[11:4] : 8'd0;
     end
 endgenerate
 

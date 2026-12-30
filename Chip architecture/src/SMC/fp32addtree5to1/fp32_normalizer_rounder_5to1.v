@@ -28,14 +28,12 @@ assign fp_out = fp_out_reg;
 
 reg signed [9:0]           exp_adj_s;
 reg [NORM_MANT_WIDTH-1:0]  mant_norm;
-integer                    msb_pos;
-integer                    shift_amt;
+reg                        found_msb;
 reg signed [10:0]          shift_amt_s;
 reg                        sticky_tmp;
 reg                        sticky;
 reg                        is_denorm_input;
 integer                    sticky_i;
-integer                    shift_left_cnt;
 
 localparam integer EXT_WIDTH = (NORM_MANT_WIDTH > IN_WIDTH) ? NORM_MANT_WIDTH : IN_WIDTH;
 wire [EXT_WIDTH-1:0] mant_ext_full = (EXT_WIDTH > IN_WIDTH) ? 
@@ -60,7 +58,8 @@ always @(*) begin : NORMALIZE_BLOCK
     zero_out_comb   = 1'b0;
     exp_adj_s  = 0;
     mant_norm  = {NORM_MANT_WIDTH{1'b0}};
-    msb_pos    = -1;
+    shift_amt_s = 11'sd0;
+    found_msb = 1'b0;
     sticky     = 1'b0;
     sticky_tmp = 1'b0;
     is_denorm_input = (exp_in == 0 && mant_raw != 0);
@@ -68,34 +67,27 @@ always @(*) begin : NORMALIZE_BLOCK
     if (mant_raw == 0) begin
         zero_out_comb = 1'b1;
     end else begin
+        // Encode a constant shift per position. Values below this tree's
+        // normalization threshold use the unshifted tiny path.
         begin : FIND_MSB
             integer i;
-            msb_pos = -1;
-            for (i = IN_WIDTH-1; i >= 0; i = i - 1) begin
-                if (mant_raw[i]) begin
-                    if (msb_pos == -1) msb_pos = i;
+            for (i = IN_WIDTH-1; i >= `FP32_MANT_WIDTH; i = i - 1) begin
+                if (mant_raw[i] && !found_msb) begin
+                    shift_amt_s = i - (TARGET_POS_GUARD - 1);
+                    found_msb = 1'b1;
                 end
             end
         end
 
-        if (msb_pos >= 0 && msb_pos < `FP32_MANT_WIDTH) begin
-            shift_amt_s = 0;
-            shift_amt   = 0;
-        end else begin
-            shift_amt = msb_pos - (TARGET_POS_GUARD - 1);
-            shift_amt_s = shift_amt;
-        end
-
         if (shift_amt_s > 0) begin
-            sticky_tmp = 1'b0;
-            for (sticky_i = 0; sticky_i < shift_amt_s; sticky_i = sticky_i + 1) begin
-                if (sticky_i < EXT_WIDTH) sticky_tmp = sticky_tmp | mant_ext_full[sticky_i];
-            end
-            mant_shifted_full = (mant_ext_full >> shift_amt_s);
+            // Only the carry bits above the normalization window can shift out low bits.
+            for (sticky_i = 0; sticky_i < EXT_WIDTH-NORM_MANT_WIDTH; sticky_i = sticky_i + 1)
+                if (sticky_i < shift_amt_s)
+                    sticky_tmp = sticky_tmp | mant_ext_full[sticky_i];
+            mant_shifted_full = mant_ext_full >> shift_amt_s;
             sticky = sticky_tmp;
         end else if (shift_amt_s < 0) begin
-            shift_left_cnt = -shift_amt_s;
-            mant_shifted_full = (mant_ext_full << shift_left_cnt);
+            mant_shifted_full = mant_ext_full << $unsigned(-shift_amt_s);
             sticky = 1'b0; 
         end else begin
             mant_shifted_full = mant_ext_full;
@@ -104,10 +96,10 @@ always @(*) begin : NORMALIZE_BLOCK
 
         mant_norm = mant_shifted_full[NORM_MANT_WIDTH-1:0];
 
-        if (msb_pos >= 0 && msb_pos < `FP32_MANT_WIDTH) begin
+        if (!found_msb) begin
             exp_adj_s = 0;
         end else if (is_denorm_input) begin
-            if (msb_pos < (TARGET_POS_GUARD - 1)) begin
+            if (shift_amt_s < 0) begin
                 exp_adj_s = 0;
             end else begin
                 exp_adj_s = 11'sd1 + shift_amt_s;
@@ -221,73 +213,36 @@ end
 // ============================================================================
 // Denormal Path
 // ============================================================================
+// Bits above the highest set guard bit are already zero. Copy the
+// overlapping fraction directly, including when GUARD_BITS is smaller.
+localparam integer TINY_BITS = (`GUARD_BITS < `FP32_MANT_WIDTH) ?
+                               `GUARD_BITS : `FP32_MANT_WIDTH;
 always @(*) begin : DENORM_COMB_BLOCK
     integer den_shift_local;
-    reg [NORM_MANT_WIDTH-1:0] dm_window;
     reg [NORM_MANT_WIDTH-1:0] dm_shifted;
     reg sticky_den_extra;
-    integer msb_in_norm;
-    reg [`FP32_MANT_WIDTH:0] denorm_mant;
 
-    dm_window = {NORM_MANT_WIDTH{1'b0}};
-    dm_shifted = {NORM_MANT_WIDTH{1'b0}};
-    sticky_den_extra = 1'b0;
-    msb_in_norm = -1;
-    denorm_mant = {(`FP32_MANT_WIDTH+1){1'b0}};
-    
-    dn_mant24_pre = {(`FP32_MANT_WIDTH+1){1'b0}};
-    dn_mant24_rounded = {(`FP32_MANT_WIDTH+1){1'b0}};
     dn_g = 1'b0;
     dn_r = 1'b0;
     dn_s = 1'b0;
     dn_lsb = 1'b0;
     dn_round_up = 1'b0;
 
-    if (tiny_to_denorm_reg) begin
-        den_shift_local = 0;
-    end else begin
-        den_shift_local = (final_exp_signed_reg <= 0) ? (1 - final_exp_signed_reg) : 0;
-    end
-
-    dm_window = mant_norm_reg;
-
-    if (den_shift_local <= 0) begin
-        sticky_den_extra = 1'b0;
-        dm_shifted = dm_window;
-    end else begin
-        if (den_shift_local > NORM_MANT_WIDTH) begin
-            sticky_den_extra = |dm_window;
-            dm_shifted = {NORM_MANT_WIDTH{1'b0}};
-        end else begin
-            sticky_den_extra = 1'b0;
-            begin : CALC_STICKY
-                integer i;
-                for (i = 0; i < NORM_MANT_WIDTH && i < den_shift_local; i = i + 1) begin
-                    sticky_den_extra = sticky_den_extra | dm_window[i];
-                end
-            end
-            dm_shifted = dm_window >> den_shift_local;
-        end
+    den_shift_local = (!tiny_to_denorm_reg && final_exp_signed_reg <= 0) ?
+                      (1 - final_exp_signed_reg) : 0;
+    dm_shifted = mant_norm_reg >> den_shift_local;
+    sticky_den_extra = 1'b0;
+    begin : CALC_STICKY
+        integer i;
+        for (i = 0; i < NORM_MANT_WIDTH; i = i + 1)
+            if (i < den_shift_local)
+                sticky_den_extra = sticky_den_extra | mant_norm_reg[i];
     end
 
     if (tiny_to_denorm_reg) begin
-        begin : FIND_MSB_IN_NORM
-            integer i;
-            for (i = `GUARD_BITS-1; i >= 0; i = i - 1) begin
-                if (mant_norm_reg[i] && msb_in_norm == -1) begin
-                    msb_in_norm = i;
-                end
-            end
-        end
-        if (msb_in_norm >= 0) begin
-            begin : COPY_DENORM_MANT
-                integer i;
-                for (i = 0; i <= `FP32_MANT_WIDTH; i = i + 1) begin
-                    if (i <= msb_in_norm)
-                        denorm_mant[i] = mant_norm_reg[i];
-                end
-            end
-            dn_mant24_pre = {1'b0, denorm_mant[`FP32_MANT_WIDTH-1:0]};
+        if (|mant_norm_reg[`GUARD_BITS-1:0]) begin
+            dn_mant24_pre = {{(`FP32_MANT_WIDTH+1-TINY_BITS){1'b0}},
+                             mant_norm_reg[TINY_BITS-1:0]};
             dn_mant24_rounded = dn_mant24_pre;
         end else begin
             dn_mant24_pre = dm_shifted[NORM_MANT_WIDTH-1:`GUARD_BITS];
