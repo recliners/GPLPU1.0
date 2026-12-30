@@ -55,7 +55,7 @@ module RtoVR #(
     // Each output uses CRU_BITS_PER_OUTPUT bits: {valid[CRU_BITS_PER_OUTPUT-1], select[CRU_SELECT_BITS-1:0]}
     parameter CRU_VALID_BITS = 1,      // Number of bits for valid signal
     parameter CRU_SELECT_BITS = 6,     // Number of bits for input select (supports 0-63)
-    parameter CRU_BITS_PER_OUTPUT = CRU_VALID_BITS + CRU_SELECT_BITS  // Total bits per output (6)
+    parameter CRU_BITS_PER_OUTPUT = CRU_VALID_BITS + CRU_SELECT_BITS  // Total bits per output (7)
 )(
     // Clock and Reset
     input  wire        clk,
@@ -234,7 +234,7 @@ parameter [5:0] OUT_IDX_RESERVED_OUT_39 = 6'd39;
 `ifdef USE_RTOVR_SPARSE_MASK
 // Source mask matrix: 40 outputs × 64 inputs
 // Generated from GPLPU RtoVR connection matrix v0.1.1 after removing the
-// deleted MIN0/MIN1 rows and columns. The 39 active masks contain 199 links.
+// deleted MIN0/MIN1 rows and columns. The 39 active masks contain 204 links.
 parameter [63:0] OUT_FROM_IN_EN_0  = 64'h0000000000001FDB;  // DVR-INTADD-S0
 parameter [63:0] OUT_FROM_IN_EN_1  = 64'h0000000000001FDB;  // DVR-INTADD-S1
 parameter [63:0] OUT_FROM_IN_EN_2  = 64'h0000000000001FDB;  // DVR-INTADD-S2
@@ -356,12 +356,18 @@ wire [NUM_OUTPUTS*CRU_SELECT_BITS-1:0] mv_out_sel;
 // MARK_DEBUG+KEEP preserves these exact nets for the portable ILA flow.
 wire [DATA_WIDTH*NUM_OUTPUTS-1:0] dbg_rtovr_mux_result_array;
 (* mark_debug = "true", keep = "true" *) wire         dbg_rtovr_rst_n;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_input3;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_input11;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_input12;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_input13;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_input30;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_input31;
+// Opt out of wide ILA probes while retaining control/status diagnostics.
+`ifdef GPLPU_NO_WIDE_DEBUG
+`define GPLPU_WIDE_PROBE
+`else
+`define GPLPU_WIDE_PROBE (* mark_debug = "true", keep = "true" *)
+`endif
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_input3;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_input11;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_input12;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_input13;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_input30;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_input31;
 (* mark_debug = "true", keep = "true" *) wire         dbg_rtovr_vld3;
 (* mark_debug = "true", keep = "true" *) wire [5:0]   dbg_rtovr_sel3;
 (* mark_debug = "true", keep = "true" *) wire         dbg_rtovr_vld4;
@@ -374,18 +380,19 @@ wire [DATA_WIDTH*NUM_OUTPUTS-1:0] dbg_rtovr_mux_result_array;
 (* mark_debug = "true", keep = "true" *) wire [5:0]   dbg_rtovr_sel16;
 (* mark_debug = "true", keep = "true" *) wire         dbg_rtovr_vld35;
 (* mark_debug = "true", keep = "true" *) wire [5:0]   dbg_rtovr_sel35;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_mux3;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_mux4;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_mux14;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_mux15;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_mux16;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_mux35;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_outreg3;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_outreg4;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_outreg14;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_outreg15;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_outreg16;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_rtovr_outreg35;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_mux3;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_mux4;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_mux14;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_mux15;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_mux16;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_mux35;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_outreg3;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_outreg4;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_outreg14;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_outreg15;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_outreg16;
+`GPLPU_WIDE_PROBE wire [127:0] dbg_rtovr_outreg35;
+`undef GPLPU_WIDE_PROBE
 
 assign dbg_rtovr_rst_n   = rst_n;
 assign dbg_rtovr_input3  = input_array_comb[IN_IDX_DR_FPMUL_D*DATA_WIDTH +: DATA_WIDTH];
@@ -521,10 +528,7 @@ endgenerate
 // Each control word (7 bits): {select[6:1], valid[0]}
 //   - bit 0: valid (vld)
 //   - bit 6:1: select (sel, 6 bits)
-// CRU select field directly uses CSV input index (1-36), then subtract 1 to get input_array position
-// CSV input indices: 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36
-// CRU select is 6-bit, supports 0-63, so all CSV input indices (1-36) can be represented
-// Simple mapping: input_array position = CSV input index - 1
+// Select is zero-based. Sources 34..63 are reserved and return zero.
 genvar k;
 generate
     for (k = 0; k < NUM_OUTPUTS; k = k + 1) begin : gen_cru_decode

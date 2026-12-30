@@ -17,6 +17,7 @@ module tb_rtovr_fpmul_to_ur;
         .rst_n(rst_n),
         .cru_rtovr(cru_rtovr),
         .dr_fpmul_d(dr_fpmul_d),
+        .dr_vout0_d(dr_fpmul_d),
         .uvr_wdata_0(uvr_wdata_0),
         .uvr_wdata_1(uvr_wdata_1),
         .uvr_wdata_2(uvr_wdata_2),
@@ -36,14 +37,21 @@ module tb_rtovr_fpmul_to_ur;
         repeat (3) @(posedge clk);
         #1;
 
+`ifdef USE_RTOVR_SPARSE_MASK
+        if ({uvr_wdata_3,uvr_wdata_2,uvr_wdata_1,uvr_wdata_0} !== 512'b0)
+            $fatal(1, "sparse mode must block direct FPMUL to UR");
+        // Drive the same payload through the legal VOUT0 return (source 13).
+        cru_rtovr[35*7 +: 28] = {4{7'h1b}};
+        @(posedge clk); #1;
+`endif
         if (uvr_wdata_0 !== dr_fpmul_d ||
             uvr_wdata_1 !== dr_fpmul_d ||
             uvr_wdata_2 !== dr_fpmul_d ||
             uvr_wdata_3 !== dr_fpmul_d)
-            $fatal(1, "FPMUL source 3 did not reach all UR write ports: %032x %032x %032x %032x",
+            $fatal(1, "FPMUL data did not reach all UR write ports: %032x %032x %032x %032x",
                    uvr_wdata_0, uvr_wdata_1, uvr_wdata_2, uvr_wdata_3);
 
-        $display("PASS: FPMUL source 3 reaches all four UR write ports");
+        $display("PASS: FPMUL data reaches all four UR write ports");
         $finish;
     end
 endmodule

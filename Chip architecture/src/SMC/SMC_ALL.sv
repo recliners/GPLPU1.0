@@ -329,12 +329,18 @@ wire [127:0] ur_rdata_3_w;
 // probe flow (see u280_debug/scripts/probe_spec.tcl).
 // ==========================================================================
 (* mark_debug = "true", keep = "true" *) wire [31:0] dbg_fp16mul_d0;
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_fp16mul_s0;  // 20261021 扩全宽：SPEC 表510 S0~S3 各 128bit，验证 VOUT0→s0123
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_fp16mul_s1;  // 20261021 新增：S1 全宽（SPEC 128bit）
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_fp16mul_s2;  // 20261021 新增：S2 全宽（SPEC 128bit）
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_fp16mul_s3;  // 20261021 新增：S3 全宽（SPEC 128bit）
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_fp16mul_s4567;  // 20261021 扩全宽：验证 VOUT0→s4567 全 8 车道
-(* mark_debug = "true", keep = "true" *) wire [127:0] dbg_vout0_d;        // 20261021 新增：VOUT0 输出数据（s4567 新连接的源）
+// Opt out of wide ILA probes while retaining control/status diagnostics.
+`ifdef GPLPU_NO_WIDE_DEBUG
+`define GPLPU_WIDE_PROBE
+`else
+`define GPLPU_WIDE_PROBE (* mark_debug = "true", keep = "true" *)
+`endif
+`GPLPU_WIDE_PROBE wire [127:0] dbg_fp16mul_s0;  // 20261021 扩全宽：SPEC 表510 S0~S3 各 128bit，验证 VOUT0→s0123
+`GPLPU_WIDE_PROBE wire [127:0] dbg_fp16mul_s1;  // 20261021 新增：S1 全宽（SPEC 128bit）
+`GPLPU_WIDE_PROBE wire [127:0] dbg_fp16mul_s2;  // 20261021 新增：S2 全宽（SPEC 128bit）
+`GPLPU_WIDE_PROBE wire [127:0] dbg_fp16mul_s3;  // 20261021 新增：S3 全宽（SPEC 128bit）
+`GPLPU_WIDE_PROBE wire [127:0] dbg_fp16mul_s4567;  // 20261021 扩全宽：验证 VOUT0→s4567 全 8 车道
+`GPLPU_WIDE_PROBE wire [127:0] dbg_vout0_d;        // 20261021 新增：VOUT0 输出数据（s4567 新连接的源）
 (* mark_debug = "true", keep = "true" *) wire [31:0] dbg_addtree8to1_d;
 (* mark_debug = "true", keep = "true" *) wire [7:0]  dbg_cru_fp16mul;
 (* mark_debug = "true", keep = "true" *) wire [6:0]  dbg_cru_fp16mul_s0123;
@@ -398,13 +404,14 @@ assign dbg_cru_addtree8to1   = cru_fp32addtree8to1;
   wire [DATA_WIDTH-1:0] ldb_ur_wdata__to__ur_i_ura_wdata;
 
   // ---- 第二轮排错探针（shiftdn/shiftup/uvr/ldb_ur 写数 + stb AXI 写通道）----
-  (* mark_debug = "true", keep = "true" *) wire [127:0] dbg_ldb_ur_wdata;
-  (* mark_debug = "true", keep = "true" *) wire [127:0] dbg_shiftdn_s;
-  (* mark_debug = "true", keep = "true" *) wire [127:0] dbg_shiftup_d;
-  (* mark_debug = "true", keep = "true" *) wire [127:0] dbg_uvr_wdata0;
+  `GPLPU_WIDE_PROBE wire [127:0] dbg_ldb_ur_wdata;
+  `GPLPU_WIDE_PROBE wire [127:0] dbg_shiftdn_s;
+  `GPLPU_WIDE_PROBE wire [127:0] dbg_shiftup_d;
+  `GPLPU_WIDE_PROBE wire [127:0] dbg_uvr_wdata0;
   (* mark_debug = "true", keep = "true" *) wire         dbg_stb_awvalid;
   (* mark_debug = "true", keep = "true" *) wire [39:0]  dbg_stb_awaddr;
-  (* mark_debug = "true", keep = "true" *) wire [127:0] dbg_stb_wdata;
+  `GPLPU_WIDE_PROBE wire [127:0] dbg_stb_wdata;
+`undef GPLPU_WIDE_PROBE
 
   assign dbg_ldb_ur_wdata = ldb_ur_wdata__to__ur_i_ura_wdata;
   assign dbg_shiftdn_s    = dvr_shiftdn_s_w;
