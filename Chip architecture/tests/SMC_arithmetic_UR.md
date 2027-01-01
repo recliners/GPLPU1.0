@@ -5,6 +5,7 @@ Run from `Chip architecture` with Python 3, Git, Icarus Verilog and vvp on PATH.
 ```sh
 python tests/check_fp16mul.py
 python tests/check_fpmul.py
+python tests/check_fpadd.py
 python tests/check_fp32_normalizers.py
 iverilog -g2012 -Isrc/SMC/define -Isrc/SMI -s tb_fp16mul_array -o array.vvp tests/tb_fp16mul_array.sv src/SMC/fp16mul/fp16tofp32_multiplier.v src/SMC/fp16mul/fp16mul.v
 vvp array.vvp
@@ -95,3 +96,64 @@ For an interface-only estimate, read `verification/xilinx_ip_stubs.sv` using
 `read_verilog -sv -lib` first and add `-DUSE_XILINX_FPMUL` to the RTL read.
 The wrapper used 384 / 386 LUT6 and 658 / 401 FF, excluding the 12 IP cores.
 This comparison assumes the two-cycle latency in both checked-in XCI files.
+
+## FPADD arithmetic, comparison and feedback
+
+The full-system file list now includes `fpadd/fp_add_core.v`. Projects with a
+manual source list should compile it alongside both precision wrappers.
+The instruction and operand ports are unchanged. Results, status and flags
+commit on the fourth edge including issue, with one new instruction per
+clock. Bubbles and masked instructions hold all three outputs. Mixed-format
+instructions write zero data and flags and leave status unchanged.
+
+Run `python tests/check_fpadd.py` for four simulations.
+
+* The native test uses exact signed integers in units of the smallest
+  subnormal and rounds from the full remainder. It checks both configurations
+  for 24,041 cycles, including all half encodings on each port in pairs,
+  sampled single-precision pairs, five rounding modes, cancellation, overflow,
+  precision changes, forwarding, in-flight reset and partial status writes.
+* The two-cycle Xilinx interface doubles use tagged data and poison invalid
+  outputs. They check lane selection, sign inversion for subtraction, status
+  and alignment over the same schedule. Vendor arithmetic requires the IP
+  simulation models. The wrapper continues to return zero flags in this mode.
+* Two tests route VIN operands through RtoVR, add them, then route the result
+  back into a subtraction. They check the different permissions for status
+  feedback with the dense and sparse masks.
+
+In native mode exact zeros produce +0. NaNs and opposite infinities set
+invalid. Finite overflow sets overflow and inexact. FP32 legacy mode keeps
+round-to-nearest-even and its payload rules, treats subnormal inputs as zero,
+and flushes subnormal outputs. Its previously undriven flags now report
+underflow and inexact on a flushed nonzero result. FP16 is unchanged by the
+legacy parameter. The status comparison uses the original second operand
+even for subtraction. FP32 status updates leave odd 16-bit groups untouched.
+
+Two cases reproduced on `a23746d` and covered by the regression are
+`3f800000 + 33000000` with upward rounding followed by idle cycles (result
+`3f800001`), and infinity plus two (infinity with clear flags).
+
+### Generic FPADD synthesis
+
+Yosys 0.72 with default parameters, compared with `a23746d`. The native
+array includes all four FP32 and eight FP16 adders and comparison logic.
+
+| Top | LUT6 before / after | FF before / after | Logic levels before / after |
+|---|---|---|---|
+| fp32_adder_pipeline | 1056 / 572 | 457 / 155 | 14 / 14 |
+| fp16_adder_pipeline | 498 / 262 | 258 / 94 | 12 / 8 |
+| fp_adder | 8653 / 4947 | 3311 / 1500 | 16 / 14 |
+
+```yosys
+read_verilog -sv -Isrc/SMI -Isrc/SMC/define src/SMC/fpadd/*.v
+synth -top fp_adder -flatten -noabc
+abc -lut 6
+stat
+ltp -noff
+```
+
+For the wrapper-only estimate, first read the stubs with
+`read_verilog -sv -lib verification/xilinx_ip_stubs.sv` and define
+`USE_XILINX_FPADD` when reading the RTL. The wrapper mapped to 1239 / 743
+LUT6 and 499 / 373 FF, excluding IP internals. Logic depth does not predict
+device frequency without placement and routing.

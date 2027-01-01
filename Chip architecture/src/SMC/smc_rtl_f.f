@@ -22,6 +22,7 @@ fp32addtree8to1/fp32_normalizer_rounder_8to1.v
 fp32addtree8to1/fp32_packer_8to1.v
 fp32addtree8to1/fp32_unpacker_8to1.v
 fp32addtree8to1/wallace_tree_8_inputs_8to1.v
+fpadd/fp_add_core.v
 fpadd/fp16_adder_pipeline.v
 fpadd/fp32_adder_pipeline.v
 fpadd/fp_adder_rtl.v
