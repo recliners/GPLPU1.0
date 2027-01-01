@@ -42,7 +42,7 @@ module fp16tofp32_multiplier  #(
     // 不随 tvalid 保持，tvalid 过后会被后续无效输入（wrapper 已把输入门控成 0）
     // 算出的 +0.0 覆盖。fp16mul.v 按固定 4 拍（compute_valid_r[3]）采样 result，
     // 因此这里补 2 拍 pad：IP C_Latency=2 + pad 2 = 4，与 `else 手写分支的
-    // 4 级流水对齐（做法同 fpmul.v 的 w_fp32_ip_tdata_q1/q2；
+    // 4 级流水对齐（与 fpmul.v 的通道寄存器和共享输出寄存器等延迟；
     // 若重生成 IP 改 C_Latency，pad 级数必须跟着改）。
     reg        v_q1, v_q2;
     reg [31:0] d_q1, d_q2;
