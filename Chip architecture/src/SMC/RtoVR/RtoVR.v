@@ -10,10 +10,10 @@
 **                                                                          **
 ** Module Description:                                                      **
 **                                                                          **
-** RtoVR Mux Module: 64-input to 40-output programmable crossbar switch   **
-** - 64 inputs (128-bit each), numbered 0-63                              **
-** - 40 outputs (128-bit each), numbered 0-39                              **
-** - CRU micro-instruction: NUM_OUTPUTS groups of CRU_BITS_PER_OUTPUT-bit {valid, select} **
+** RtoVR: programmable crossbar with 64 source encodings per output        **
+** - 34 active 128-bit sources, encodings 34..63 reserved                              **
+** - 39 active 128-bit destinations, output 39 reserved                              **
+** - CRU micro-instruction: NUM_OUTPUTS groups of CRU_BITS_PER_OUTPUT-bit {select, valid} **
 ** - Supports input/output pipeline stages                                  **
 ** - Supports source mask matrix OUT_FROM_IN_EN for security/functionality  **
 **                                                                          **
@@ -48,14 +48,20 @@ module RtoVR #(
     
     // Interface parameters
     parameter DATA_WIDTH = 128,         // Data width (128-bit)
-    parameter NUM_INPUTS = 36,          // Number of inputs (0-63)
+    parameter NUM_INPUTS = 36,          // Physical array slots, including padding
     parameter NUM_OUTPUTS = 40,        // Number of outputs (0-39)
     
     // CRU (Control Register Upstream) format parameters
-    // Each output uses CRU_BITS_PER_OUTPUT bits: {valid[CRU_BITS_PER_OUTPUT-1], select[CRU_SELECT_BITS-1:0]}
+    // Each output uses CRU_BITS_PER_OUTPUT bits: {select[CRU_SELECT_BITS-1:0], valid}
     parameter CRU_VALID_BITS = 1,      // Number of bits for valid signal
     parameter CRU_SELECT_BITS = 6,     // Number of bits for input select (supports 0-63)
-    parameter CRU_BITS_PER_OUTPUT = CRU_VALID_BITS + CRU_SELECT_BITS  // Total bits per output (7)
+    parameter CRU_BITS_PER_OUTPUT = CRU_VALID_BITS + CRU_SELECT_BITS,
+
+    // A global enable takes precedence over the per-port bitmap.
+    parameter INPUT_PIPE_STAGE = 0,
+    parameter OUTPUT_PIPE_STAGE = 1,
+    parameter [NUM_INPUTS-1:0] IN_PIPE_EN = {NUM_INPUTS{1'b0}},
+    parameter [NUM_OUTPUTS-1:0] OUT_PIPE_EN = {NUM_OUTPUTS{1'b0}}
 )(
     // Clock and Reset
     input  wire        clk,
@@ -65,7 +71,7 @@ module RtoVR #(
     input  wire [NUM_OUTPUTS*CRU_BITS_PER_OUTPUT-1:0] cru_rtovr,
     output wire [NUM_OUTPUTS*CRU_BITS_PER_OUTPUT-1:0] cru_rtovr_o,
     
-    // 64 Inputs (128-bit each) - Input mapping according to PDF Table 1
+    // Physical inputs (128-bit each) - mapping according to PDF Table 1
     input  wire [127:0] dr_intadd_d0,        // Input 0
     input  wire [127:0] dr_intadd_d1,        // Input 1
     input  wire [127:0] dr_intadd_st,        // Input 2
@@ -100,7 +106,7 @@ module RtoVR #(
     input  wire [127:0] ur_rdata_1,          // Input 31
     input  wire [127:0] ur_rdata_2,          // Input 32
     input  wire [127:0] ur_rdata_3,          // Input 33
-    // Reserved inputs 34-63 (default to 0)
+    // Reserved selector values 34-63 return zero.
     
     // 40 Outputs (128-bit each) - Output mapping according to PDF Table 1
     output wire [127:0] dvr_intadd_s0,        // Output 0
@@ -144,14 +150,6 @@ module RtoVR #(
     output wire [127:0] uvr_wdata_3,          // Output 38 (CSV列41)
     output wire [127:0] reserved_out_39        // Output 39 (reserved)
 );
-
-// ============================================================================
-// Parameters
-// ============================================================================
-parameter INPUT_PIPE_STAGE = 0;        // Global input pipeline stage (0 or 1)
-parameter OUTPUT_PIPE_STAGE = 1;       // Global output pipeline stage (0 or 1)
-parameter [NUM_INPUTS-1:0] IN_PIPE_EN = {NUM_INPUTS{1'b0}};   // Per-input pipeline enable bitmap
-parameter [NUM_OUTPUTS-1:0] OUT_PIPE_EN = {NUM_OUTPUTS{1'b0}};  // Per-output pipeline enable bitmap
 
 // Input index parameters (according to mapping_table.txt)
 parameter [5:0] IN_IDX_DR_INTADD_D0 = 6'd0;
@@ -328,7 +326,7 @@ parameter [63:0] OUT_FROM_IN_EN_39 = 64'hFFFF_FFFF_FFFF_FFFF;  // reserved outpu
 // ============================================================================
 // Wire Declarations
 // ============================================================================
-// Input array (64 × 128-bit)
+// Input data before and after per-source staging
 wire [DATA_WIDTH*NUM_INPUTS-1:0] input_array;
 wire [DATA_WIDTH*NUM_INPUTS-1:0] input_array_comb;
 
@@ -419,12 +417,12 @@ assign dbg_rtovr_mux14   = dbg_rtovr_mux_result_array[OUT_IDX_DVR_VIN0_S*DATA_WI
 assign dbg_rtovr_mux15   = dbg_rtovr_mux_result_array[OUT_IDX_DVR_VIN1_S*DATA_WIDTH +: DATA_WIDTH];
 assign dbg_rtovr_mux16   = dbg_rtovr_mux_result_array[OUT_IDX_DVR_VOUT0_S*DATA_WIDTH +: DATA_WIDTH];
 assign dbg_rtovr_mux35   = dbg_rtovr_mux_result_array[OUT_IDX_UVR_WDATA_0*DATA_WIDTH +: DATA_WIDTH];
-assign dbg_rtovr_outreg3 = output_array_reg[OUT_IDX_DVR_FPMUL_S0*DATA_WIDTH +: DATA_WIDTH];
-assign dbg_rtovr_outreg4 = output_array_reg[OUT_IDX_DVR_FPMUL_S1*DATA_WIDTH +: DATA_WIDTH];
-assign dbg_rtovr_outreg14 = output_array_reg[OUT_IDX_DVR_VIN0_S*DATA_WIDTH +: DATA_WIDTH];
-assign dbg_rtovr_outreg15 = output_array_reg[OUT_IDX_DVR_VIN1_S*DATA_WIDTH +: DATA_WIDTH];
-assign dbg_rtovr_outreg16 = output_array_reg[OUT_IDX_DVR_VOUT0_S*DATA_WIDTH +: DATA_WIDTH];
-assign dbg_rtovr_outreg35 = output_array_reg[OUT_IDX_UVR_WDATA_0*DATA_WIDTH +: DATA_WIDTH];
+assign dbg_rtovr_outreg3 = output_array_pipe[OUT_IDX_DVR_FPMUL_S0*DATA_WIDTH +: DATA_WIDTH];
+assign dbg_rtovr_outreg4 = output_array_pipe[OUT_IDX_DVR_FPMUL_S1*DATA_WIDTH +: DATA_WIDTH];
+assign dbg_rtovr_outreg14 = output_array_pipe[OUT_IDX_DVR_VIN0_S*DATA_WIDTH +: DATA_WIDTH];
+assign dbg_rtovr_outreg15 = output_array_pipe[OUT_IDX_DVR_VIN1_S*DATA_WIDTH +: DATA_WIDTH];
+assign dbg_rtovr_outreg16 = output_array_pipe[OUT_IDX_DVR_VOUT0_S*DATA_WIDTH +: DATA_WIDTH];
+assign dbg_rtovr_outreg35 = output_array_pipe[OUT_IDX_UVR_WDATA_0*DATA_WIDTH +: DATA_WIDTH];
         
 `ifdef USE_RTOVR_SPARSE_MASK
 
@@ -570,7 +568,7 @@ generate
     end
 endgenerate
 
-// CRU pipeline: if input pipeline is enabled, cru_rtovr_o is also pipelined
+// CRU forwarding always takes one cycle, independent of data staging.
 always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         cru_rtovr_dff <= {(NUM_OUTPUTS*CRU_BITS_PER_OUTPUT){1'b0}};
@@ -582,64 +580,94 @@ end
 assign cru_rtovr_o = cru_rtovr_dff;
 
 // ============================================================================
-// Output Mux Logic (64:1 MUX for each output) + Output Register Latch
+// Masked output selection and optional registers
 // ============================================================================
 // - 组合逻辑：用当前 mv_out_sel 和 mask 从 input_array_comb 中选出 128bit -> mux_result
 // - 资源裁剪：按编译期参数(OUTPUT_PIPE_STAGE/OUT_PIPE_EN) generate-if，使能则锁存寄存器，否则组合直通
+// Convert each destination mask into a compact list of physical sources
+// at elaboration time. The six-bit instruction encoding is unchanged.
+localparam integer ACTIVE_SOURCES = 34;
+function automatic [63:0] routes_for;
+    input integer destination;
+    begin
+        case (destination)
+            OUT_IDX_DVR_INTADD_S0:  routes_for = OUT_FROM_IN_EN_0;
+            OUT_IDX_DVR_INTADD_S1:  routes_for = OUT_FROM_IN_EN_1;
+            OUT_IDX_DVR_INTADD_S2:  routes_for = OUT_FROM_IN_EN_2;
+            OUT_IDX_DVR_FPMUL_S0:  routes_for = OUT_FROM_IN_EN_3;
+            OUT_IDX_DVR_FPMUL_S1:  routes_for = OUT_FROM_IN_EN_4;
+            OUT_IDX_DVR_FPADD_S0:  routes_for = OUT_FROM_IN_EN_5;
+            OUT_IDX_DVR_FPADD_S1:  routes_for = OUT_FROM_IN_EN_6;
+            OUT_IDX_DVR_FPTOFP_S:  routes_for = OUT_FROM_IN_EN_7;
+            OUT_IDX_DVR_INTTOINT_S:  routes_for = OUT_FROM_IN_EN_8;
+            OUT_IDX_DVR_FPTOINT_S:  routes_for = OUT_FROM_IN_EN_9;
+            OUT_IDX_DVR_INTTOFP_S:  routes_for = OUT_FROM_IN_EN_10;
+            OUT_IDX_DVR_LOGIC_S0:  routes_for = OUT_FROM_IN_EN_11;
+            OUT_IDX_DVR_LOGIC_S1:  routes_for = OUT_FROM_IN_EN_12;
+            OUT_IDX_DVR_LOGIC_ST:  routes_for = OUT_FROM_IN_EN_13;
+            OUT_IDX_DVR_VIN0_S:  routes_for = OUT_FROM_IN_EN_14;
+            OUT_IDX_DVR_VIN1_S:  routes_for = OUT_FROM_IN_EN_15;
+            OUT_IDX_DVR_VOUT0_S:  routes_for = OUT_FROM_IN_EN_16;
+            OUT_IDX_DVR_INT8TOFP16_S0:  routes_for = OUT_FROM_IN_EN_17;
+            OUT_IDX_DVR_INT8TOFP16_S1:  routes_for = OUT_FROM_IN_EN_18;
+            OUT_IDX_DVR_FP16MUL_S0:  routes_for = OUT_FROM_IN_EN_19;
+            OUT_IDX_DVR_FP16MUL_S1:  routes_for = OUT_FROM_IN_EN_20;
+            OUT_IDX_DVR_FP16MUL_S2:  routes_for = OUT_FROM_IN_EN_21;
+            OUT_IDX_DVR_FP16MUL_S3:  routes_for = OUT_FROM_IN_EN_22;
+            OUT_IDX_DVR_FP16MUL_S4567:  routes_for = OUT_FROM_IN_EN_23;
+            OUT_IDX_DVR_FP32ADDTREE5TO1_S0:  routes_for = OUT_FROM_IN_EN_24;
+            OUT_IDX_DVR_FP32ADDTREE5TO1_S1:  routes_for = OUT_FROM_IN_EN_25;
+            OUT_IDX_DVR_FP32ADDTREE5TO1_S2:  routes_for = OUT_FROM_IN_EN_26;
+            OUT_IDX_DVR_FP32ADDTREE5TO1_S3:  routes_for = OUT_FROM_IN_EN_27;
+            OUT_IDX_DVR_FP32ADDTREE5TO1_S4:  routes_for = OUT_FROM_IN_EN_28;
+            OUT_IDX_DVR_FP32ADDTREE5TO1_S5:  routes_for = OUT_FROM_IN_EN_29;
+            OUT_IDX_DVR_FP32ADDTREE5TO1_S6:  routes_for = OUT_FROM_IN_EN_30;
+            OUT_IDX_DVR_FP32ADDTREE5TO1_S7:  routes_for = OUT_FROM_IN_EN_31;
+            OUT_IDX_DVR_FP32ADDTREE8TO1_S0:  routes_for = OUT_FROM_IN_EN_32;
+            OUT_IDX_DVR_FP32ADDTREE8TO1_S1:  routes_for = OUT_FROM_IN_EN_33;
+            OUT_IDX_DVR_SHIFTDN_S:  routes_for = OUT_FROM_IN_EN_34;
+            OUT_IDX_UVR_WDATA_0:  routes_for = OUT_FROM_IN_EN_35;
+            OUT_IDX_UVR_WDATA_1:  routes_for = OUT_FROM_IN_EN_36;
+            OUT_IDX_UVR_WDATA_2:  routes_for = OUT_FROM_IN_EN_37;
+            OUT_IDX_UVR_WDATA_3:  routes_for = OUT_FROM_IN_EN_38;
+            OUT_IDX_RESERVED_OUT_39:  routes_for = OUT_FROM_IN_EN_39;
+            default: routes_for = 64'h0;
+        endcase
+    end
+endfunction
+
+function automatic integer source_count;
+    input [63:0] mask;
+    integer n;
+    begin
+        source_count = 0;
+        for (n=0; n<ACTIVE_SOURCES; n=n+1)
+            source_count = source_count + mask[n];
+    end
+endfunction
+
+// Pad the final group with index zero. The rank check below disables
+// those slots, even if source zero itself is allowed.
+localparam integer SLOTS = 4*((ACTIVE_SOURCES+3)/4);
+function automatic [6*SLOTS-1:0] source_ids;
+    input [63:0] mask;
+    integer n;
+    begin
+        source_ids = 0;
+        for (n=ACTIVE_SOURCES-1; n>=0; n=n-1)
+            if (mask[n]) source_ids = {source_ids[6*SLOTS-7:0], n[5:0]};
+    end
+endfunction
+
 genvar j;
 generate
     for (j = 0; j < NUM_OUTPUTS; j = j + 1) begin : gen_output_mux
-        // Get the source mask for this output (64-bit: one bit per input source)
-        // Each output has its own 64-bit mask to control which of the 64 inputs are allowed
-        // In generate loop, j is a compile-time constant, so we use generate case to select
-        // the corresponding parameter directly. This creates a 40×64 source mask matrix.
-        wire [63:0] out_mask;
-        
-        case (j)
-            OUT_IDX_DVR_INTADD_S0:  assign out_mask = OUT_FROM_IN_EN_0;
-            OUT_IDX_DVR_INTADD_S1:  assign out_mask = OUT_FROM_IN_EN_1;
-            OUT_IDX_DVR_INTADD_S2:  assign out_mask = OUT_FROM_IN_EN_2;
-            OUT_IDX_DVR_FPMUL_S0:  assign out_mask = OUT_FROM_IN_EN_3;
-            OUT_IDX_DVR_FPMUL_S1:  assign out_mask = OUT_FROM_IN_EN_4;
-            OUT_IDX_DVR_FPADD_S0:  assign out_mask = OUT_FROM_IN_EN_5;
-            OUT_IDX_DVR_FPADD_S1:  assign out_mask = OUT_FROM_IN_EN_6;
-            OUT_IDX_DVR_FPTOFP_S:  assign out_mask = OUT_FROM_IN_EN_7;
-            OUT_IDX_DVR_INTTOINT_S:  assign out_mask = OUT_FROM_IN_EN_8;
-            OUT_IDX_DVR_FPTOINT_S:  assign out_mask = OUT_FROM_IN_EN_9;
-            OUT_IDX_DVR_INTTOFP_S:  assign out_mask = OUT_FROM_IN_EN_10;
-            OUT_IDX_DVR_LOGIC_S0:  assign out_mask = OUT_FROM_IN_EN_11;
-            OUT_IDX_DVR_LOGIC_S1:  assign out_mask = OUT_FROM_IN_EN_12;
-            OUT_IDX_DVR_LOGIC_ST:  assign out_mask = OUT_FROM_IN_EN_13;
-            OUT_IDX_DVR_VIN0_S:  assign out_mask = OUT_FROM_IN_EN_14;
-            OUT_IDX_DVR_VIN1_S:  assign out_mask = OUT_FROM_IN_EN_15;
-            OUT_IDX_DVR_VOUT0_S:  assign out_mask = OUT_FROM_IN_EN_16;
-            OUT_IDX_DVR_INT8TOFP16_S0:  assign out_mask = OUT_FROM_IN_EN_17;
-            OUT_IDX_DVR_INT8TOFP16_S1:  assign out_mask = OUT_FROM_IN_EN_18;
-            OUT_IDX_DVR_FP16MUL_S0:  assign out_mask = OUT_FROM_IN_EN_19;
-            OUT_IDX_DVR_FP16MUL_S1:  assign out_mask = OUT_FROM_IN_EN_20;
-            OUT_IDX_DVR_FP16MUL_S2:  assign out_mask = OUT_FROM_IN_EN_21;
-            OUT_IDX_DVR_FP16MUL_S3:  assign out_mask = OUT_FROM_IN_EN_22;
-            OUT_IDX_DVR_FP16MUL_S4567:  assign out_mask = OUT_FROM_IN_EN_23;
-            OUT_IDX_DVR_FP32ADDTREE5TO1_S0:  assign out_mask = OUT_FROM_IN_EN_24;
-            OUT_IDX_DVR_FP32ADDTREE5TO1_S1:  assign out_mask = OUT_FROM_IN_EN_25;
-            OUT_IDX_DVR_FP32ADDTREE5TO1_S2:  assign out_mask = OUT_FROM_IN_EN_26;
-            OUT_IDX_DVR_FP32ADDTREE5TO1_S3:  assign out_mask = OUT_FROM_IN_EN_27;
-            OUT_IDX_DVR_FP32ADDTREE5TO1_S4:  assign out_mask = OUT_FROM_IN_EN_28;
-            OUT_IDX_DVR_FP32ADDTREE5TO1_S5:  assign out_mask = OUT_FROM_IN_EN_29;
-            OUT_IDX_DVR_FP32ADDTREE5TO1_S6:  assign out_mask = OUT_FROM_IN_EN_30;
-            OUT_IDX_DVR_FP32ADDTREE5TO1_S7:  assign out_mask = OUT_FROM_IN_EN_31;
-            OUT_IDX_DVR_FP32ADDTREE8TO1_S0:  assign out_mask = OUT_FROM_IN_EN_32;
-            OUT_IDX_DVR_FP32ADDTREE8TO1_S1:  assign out_mask = OUT_FROM_IN_EN_33;
-            OUT_IDX_DVR_SHIFTDN_S:  assign out_mask = OUT_FROM_IN_EN_34;
-            OUT_IDX_UVR_WDATA_0:  assign out_mask = OUT_FROM_IN_EN_35;
-            OUT_IDX_UVR_WDATA_1:  assign out_mask = OUT_FROM_IN_EN_36;
-            OUT_IDX_UVR_WDATA_2:  assign out_mask = OUT_FROM_IN_EN_37;
-            OUT_IDX_UVR_WDATA_3:  assign out_mask = OUT_FROM_IN_EN_38;
-            OUT_IDX_RESERVED_OUT_39:  assign out_mask = OUT_FROM_IN_EN_39;
-            default: assign out_mask = 64'h0;
-        endcase
-        
-        // 64:1 MUX with source mask（使用当前拍 sel）
+        // Output 39 is tied low at the public port. Elide its mux even
+        // when the relaxed route masks are all ones.
+        localparam [63:0] MASK = (j == OUT_IDX_RESERVED_OUT_39) ? 64'd0 : routes_for(j);
+        localparam integer N = source_count(MASK);
+        localparam [6*SLOTS-1:0] IDS = source_ids(MASK);
+        // Selection always uses the current CRU word.
         wire [CRU_SELECT_BITS-1:0] sel = mv_out_sel[(j+1)*CRU_SELECT_BITS-1:j*CRU_SELECT_BITS];
         
 `ifdef USE_RTOVR_SPARSE_MASK
@@ -690,47 +718,67 @@ generate
             default: ; // No assignment for invalid j
         endcase
 `endif     
-        // Generate 64-way mux using case statement for better synthesis
-        // sel 为当前拍 CRU 的 select，mux_result 为组合选出的 128bit（供 vld 有效时锁存）
-        reg [127:0] mux_result;
-        always @(*) begin
-            case (sel)
-                    IN_IDX_DR_INTADD_D0:  mux_result = out_mask[IN_IDX_DR_INTADD_D0]  ? input_array_comb[IN_IDX_DR_INTADD_D0*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_INTADD_D0*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_INTADD_D1:  mux_result = out_mask[IN_IDX_DR_INTADD_D1]  ? input_array_comb[IN_IDX_DR_INTADD_D1*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_INTADD_D1*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_INTADD_ST:  mux_result = out_mask[IN_IDX_DR_INTADD_ST]  ? input_array_comb[IN_IDX_DR_INTADD_ST*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_INTADD_ST*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FPMUL_D:  mux_result = out_mask[IN_IDX_DR_FPMUL_D]  ? input_array_comb[IN_IDX_DR_FPMUL_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FPMUL_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FPADD_D:  mux_result = out_mask[IN_IDX_DR_FPADD_D]  ? input_array_comb[IN_IDX_DR_FPADD_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FPADD_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FPADD_ST:  mux_result = out_mask[IN_IDX_DR_FPADD_ST]  ? input_array_comb[IN_IDX_DR_FPADD_ST*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FPADD_ST*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FPTOFP_D:  mux_result = out_mask[IN_IDX_DR_FPTOFP_D]  ? input_array_comb[IN_IDX_DR_FPTOFP_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FPTOFP_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_INTTOINT_D:  mux_result = out_mask[IN_IDX_DR_INTTOINT_D]  ? input_array_comb[IN_IDX_DR_INTTOINT_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_INTTOINT_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FPTOINT_D:  mux_result = out_mask[IN_IDX_DR_FPTOINT_D]  ? input_array_comb[IN_IDX_DR_FPTOINT_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FPTOINT_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_INTTOFP_D:  mux_result = out_mask[IN_IDX_DR_INTTOFP_D]  ? input_array_comb[IN_IDX_DR_INTTOFP_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_INTTOFP_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_LOGIC_D:  mux_result = out_mask[IN_IDX_DR_LOGIC_D]  ? input_array_comb[IN_IDX_DR_LOGIC_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_LOGIC_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_VIN0_D:  mux_result = out_mask[IN_IDX_DR_VIN0_D]  ? input_array_comb[IN_IDX_DR_VIN0_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_VIN0_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_VIN1_D:  mux_result = out_mask[IN_IDX_DR_VIN1_D]  ? input_array_comb[IN_IDX_DR_VIN1_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_VIN1_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_VOUT0_D:  mux_result = out_mask[IN_IDX_DR_VOUT0_D]  ? input_array_comb[IN_IDX_DR_VOUT0_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_VOUT0_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_INT8TOFP16_D0:  mux_result = out_mask[IN_IDX_DR_INT8TOFP16_D0]  ? input_array_comb[IN_IDX_DR_INT8TOFP16_D0*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_INT8TOFP16_D0*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_INT8TOFP16_D1:  mux_result = out_mask[IN_IDX_DR_INT8TOFP16_D1]  ? input_array_comb[IN_IDX_DR_INT8TOFP16_D1*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_INT8TOFP16_D1*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_INT8TOFP16_D2:  mux_result = out_mask[IN_IDX_DR_INT8TOFP16_D2]  ? input_array_comb[IN_IDX_DR_INT8TOFP16_D2*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_INT8TOFP16_D2*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_INT8TOFP16_D3:  mux_result = out_mask[IN_IDX_DR_INT8TOFP16_D3]  ? input_array_comb[IN_IDX_DR_INT8TOFP16_D3*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_INT8TOFP16_D3*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FP16MUL_D0:  mux_result = out_mask[IN_IDX_DR_FP16MUL_D0]  ? input_array_comb[IN_IDX_DR_FP16MUL_D0*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FP16MUL_D0*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FP16MUL_D1:  mux_result = out_mask[IN_IDX_DR_FP16MUL_D1]  ? input_array_comb[IN_IDX_DR_FP16MUL_D1*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FP16MUL_D1*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FP16MUL_D2:  mux_result = out_mask[IN_IDX_DR_FP16MUL_D2]  ? input_array_comb[IN_IDX_DR_FP16MUL_D2*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FP16MUL_D2*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FP16MUL_D3:  mux_result = out_mask[IN_IDX_DR_FP16MUL_D3]  ? input_array_comb[IN_IDX_DR_FP16MUL_D3*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FP16MUL_D3*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FP16MUL_D4:  mux_result = out_mask[IN_IDX_DR_FP16MUL_D4]  ? input_array_comb[IN_IDX_DR_FP16MUL_D4*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FP16MUL_D4*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FP16MUL_D5:  mux_result = out_mask[IN_IDX_DR_FP16MUL_D5]  ? input_array_comb[IN_IDX_DR_FP16MUL_D5*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FP16MUL_D5*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FP16MUL_D6:  mux_result = out_mask[IN_IDX_DR_FP16MUL_D6]  ? input_array_comb[IN_IDX_DR_FP16MUL_D6*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FP16MUL_D6*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FP16MUL_D7:  mux_result = out_mask[IN_IDX_DR_FP16MUL_D7]  ? input_array_comb[IN_IDX_DR_FP16MUL_D7*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FP16MUL_D7*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FP32ADDTREE5TO1_D0:  mux_result = out_mask[IN_IDX_DR_FP32ADDTREE5TO1_D0]  ? input_array_comb[IN_IDX_DR_FP32ADDTREE5TO1_D0*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FP32ADDTREE5TO1_D0*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FP32ADDTREE5TO1_D1:  mux_result = out_mask[IN_IDX_DR_FP32ADDTREE5TO1_D1]  ? input_array_comb[IN_IDX_DR_FP32ADDTREE5TO1_D1*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FP32ADDTREE5TO1_D1*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_FP32ADDTREE8TO1_D:  mux_result = out_mask[IN_IDX_DR_FP32ADDTREE8TO1_D]  ? input_array_comb[IN_IDX_DR_FP32ADDTREE8TO1_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_FP32ADDTREE8TO1_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_DR_SHIFTUP_D:  mux_result = out_mask[IN_IDX_DR_SHIFTUP_D]  ? input_array_comb[IN_IDX_DR_SHIFTUP_D*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_DR_SHIFTUP_D*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_UR_RDATA_0:  mux_result = out_mask[IN_IDX_UR_RDATA_0]  ? input_array_comb[IN_IDX_UR_RDATA_0*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_UR_RDATA_0*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_UR_RDATA_1:  mux_result = out_mask[IN_IDX_UR_RDATA_1]  ? input_array_comb[IN_IDX_UR_RDATA_1*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_UR_RDATA_1*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_UR_RDATA_2:  mux_result = out_mask[IN_IDX_UR_RDATA_2]  ? input_array_comb[IN_IDX_UR_RDATA_2*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_UR_RDATA_2*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    IN_IDX_UR_RDATA_3:  mux_result = out_mask[IN_IDX_UR_RDATA_3]  ? input_array_comb[IN_IDX_UR_RDATA_3*DATA_WIDTH + DATA_WIDTH-1 : IN_IDX_UR_RDATA_3*DATA_WIDTH]     : {DATA_WIDTH{1'b0}};
-                    default: mux_result = {DATA_WIDTH{1'b0}};
-                endcase
+        wire [DATA_WIDTH-1:0] mux_result;
+        if (N == 0) begin : no_sources
+            assign mux_result = 0;
+        end else if (N <= 4) begin : small_mux
+            wire [DATA_WIDTH-1:0] word [0:3];
+            for (genvar p=0; p<4; p=p+1) begin : pick
+                localparam [5:0] S = IDS[6*p +: 6];
+                assign word[p] = (p < N && sel == S) ? input_array_comb[S*DATA_WIDTH +: DATA_WIDTH] : 0;
+            end
+            assign mux_result = word[0] | word[1] | word[2] | word[3];
+        end else begin : wide_mux
+            // A four-way mux consumes four data pins and two local select
+            // pins per LUT6. Decode the original source IDs within each
+            // group so no global low address bit must drive every group.
+            // Keep the two LUT boundaries to prevent re-flattening.
+            localparam integer GROUPS = (N+3)/4;
+            wire [GROUPS-1:0] hit;
+            (* keep = "true" *) wire [DATA_WIDTH-1:0] data [0:GROUPS-1];
+            for (genvar g=0; g<GROUPS; g=g+1) begin : group
+                wire [3:0] match;
+                wire [4*DATA_WIDTH-1:0] values;
+                for (genvar p=0; p<4; p=p+1) begin : pick
+                    localparam [5:0] S = IDS[6*(4*g+p) +: 6];
+                    assign match[p] = (4*g+p < N) && (sel == S);
+                    assign values[p*DATA_WIDTH +: DATA_WIDTH] =
+                        (4*g+p < N) ? input_array_comb[S*DATA_WIDTH +: DATA_WIDTH] : 0;
+                end
+                if (4*g+3 < N) begin : full_group
+                    wire [1:0] index = {match[2] | match[3], match[1] | match[3]};
+                    assign data[g] = values[index*DATA_WIDTH +: DATA_WIDTH];
+                    assign hit[g] = |match;
+                end else begin : tail_group
+                    // Up to three one-hot terms also fit a LUT6. No match
+                    // already produces zero, so the next stage can pass it.
+                    assign hit[g] = 1'b1;
+                    assign data[g] = (match[0] ? values[0 +: DATA_WIDTH] : {DATA_WIDTH{1'b0}}) |
+                                     (match[1] ? values[DATA_WIDTH +: DATA_WIDTH] : {DATA_WIDTH{1'b0}}) |
+                                     (match[2] ? values[2*DATA_WIDTH +: DATA_WIDTH] : {DATA_WIDTH{1'b0}});
+                end
+            end
+            // Each bank combines three pairs of group data and hit bits.
+            localparam integer BANKS = (GROUPS+2)/3;
+            (* keep = "true" *) wire [DATA_WIDTH-1:0] partial [0:BANKS-1];
+            for (genvar bank=0; bank<BANKS; bank=bank+1) begin : combine
+                wire [DATA_WIDTH-1:0] term [0:2];
+                for (genvar t=0; t<3; t=t+1) begin : select_group
+                    localparam integer G = 3*bank+t;
+                    if (G < GROUPS)
+                        assign term[t] = hit[G] ? data[G] : 0;
+                    else
+                        assign term[t] = 0;
+                end
+                assign partial[bank] = term[0] | term[1] | term[2];
+            end
+            reg [DATA_WIDTH-1:0] merged;
+            integer m;
+            always @* begin
+                merged = 0;
+                for (m=0; m<BANKS; m=m+1) merged = merged | partial[m];
+            end
+            assign mux_result = merged;
         end
 
         assign dbg_rtovr_mux_result_array[(j+1)*DATA_WIDTH-1:j*DATA_WIDTH] = mux_result;
